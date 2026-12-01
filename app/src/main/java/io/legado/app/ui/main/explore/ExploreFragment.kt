@@ -27,6 +27,7 @@ import io.legado.app.ui.book.explore.ExploreShowActivity
 import io.legado.app.ui.book.search.SearchActivity
 import io.legado.app.ui.book.source.edit.BookSourceEditActivity
 import io.legado.app.ui.main.MainFragmentInterface
+import io.legado.app.ui.main.RemoteLibraryHost
 import io.legado.app.utils.applyTint
 import io.legado.app.utils.flowWithLifecycleAndDatabaseChange
 import io.legado.app.utils.setEdgeEffectColor
@@ -42,6 +43,7 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
 
 /**
  * 发现界面
@@ -62,18 +64,24 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     private val binding by viewBinding(FragmentExploreBinding::bind)
     private val adapter by lazy { ExploreAdapter(requireContext(), this) }
     private val linearLayoutManager by lazy { LinearLayoutManager(context) }
-    private val searchView: SearchView by lazy {
-        binding.titleBar.findViewById(R.id.search_view)
-    }
+    private val searchView: SearchView get() = binding.titleBar.findViewById(R.id.search_view)
     private val diffItemCallBack = ExploreDiffItemCallBack()
     private val groups = linkedSetOf<String>()
     private var exploreFlowJob: Job? = null
     private var groupsMenu: SubMenu? = null
+    private var remoteSources = emptyList<BookSourcePart>()
+    private var remoteJob: Job? = null
+    private val remoteHost get() = activity as? RemoteLibraryHost
+    override val remoteExplore get() = remoteHost?.remoteExplore
 
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
         setSupportToolbar(binding.titleBar.toolbar)
         initSearchView()
         initRecyclerView()
+        if (remoteHost != null) {
+            refreshRemote()
+            return
+        }
         initGroupData()
         upExploreData()
     }
@@ -81,6 +89,12 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     override fun onCompatCreateOptionsMenu(menu: Menu) {
         super.onCompatCreateOptionsMenu(menu)
         menuInflater.inflate(R.menu.main_explore, menu)
+        if (remoteHost != null) {
+            menu.add(R.string.refresh).setIcon(R.drawable.ic_refresh_black_24dp).apply {
+                setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                setOnMenuItemClickListener { refreshRemote(); true }
+            }
+        }
         groupsMenu = menu.findItem(R.id.menu_group)?.subMenu
         upGroupsMenu()
     }
@@ -136,6 +150,10 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
     }
 
     private fun upExploreData(searchKey: String? = null) {
+        if (remoteHost != null) {
+            filterRemote(searchKey.orEmpty())
+            return
+        }
         exploreFlowJob?.cancel()
         exploreFlowJob = viewLifecycleOwner.lifecycleScope.launch {
             when {
@@ -165,6 +183,39 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
         }
     }
 
+    private fun refreshRemote() {
+        val remote = remoteExplore ?: return
+        remoteJob?.cancel()
+        remoteJob = viewLifecycleOwner.lifecycleScope.launch {
+            try {
+                remoteSources = remote.sources()
+                groups.clear()
+                groups.addAll(remoteSources.mapNotNull { it.bookSourceGroup }.distinct())
+                upGroupsMenu()
+                adapter.compressExplore()
+                filterRemote(searchView.query.toString())
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                binding.tvEmptyMsg.text = e.message ?: getString(R.string.error)
+                binding.tvEmptyMsg.isGone = false
+            }
+        }
+    }
+
+    fun refreshRemoteSources() {
+        if (view != null && remoteHost != null) refreshRemote()
+    }
+
+    private fun filterRemote(query: String) {
+        adapter.compressExplore()
+        val list = if (query.startsWith("group:")) {
+            remoteSources.filter { it.bookSourceGroup.equals(query.substringAfter(':'), true) }
+        } else remoteSources.filter { it.bookSourceName.contains(query, true) || it.bookSourceUrl.contains(query, true) }
+        binding.tvEmptyMsg.setText(R.string.explore_empty)
+        binding.tvEmptyMsg.isGone = list.isNotEmpty()
+        adapter.setItems(list, diffItemCallBack)
+    }
+
     override fun onResume() {
         super.onResume()
         adapter.upResumed(true)
@@ -175,6 +226,15 @@ class ExploreFragment() : VMBaseFragment<ExploreViewModel>(R.layout.fragment_exp
         searchView.clearFocus()
         adapter.onPause()
         super.onPause()
+    }
+
+    override fun onDestroyView() {
+        if (remoteHost != null) {
+            adapter.compressExplore()
+            binding.rvFind.adapter = null
+            groupsMenu = null
+        }
+        super.onDestroyView()
     }
 
     private fun upGroupsMenu() = groupsMenu?.transaction { subMenu ->

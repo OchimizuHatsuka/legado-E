@@ -21,19 +21,28 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileNotFoundException
+import java.io.InputStream
+import java.io.IOException
 import java.security.MessageDigest
 
 @Keep internal data class NovelAnchor(val paragraph: Int, val offset: Int, val quote: String, val revision: String)
-@Keep internal data class ServerPosition(val chapterUrl: String, val chapterIndex: Int, val chapterTitle: String?, val scrollPosition: Double, val anchor: NovelAnchor?, val updatedAt: Long = 0)
+@Keep internal data class ServerMangaPosition(val imageIndex: Int, val imageKey: String, val manifestRevision: String)
+@Keep internal data class ServerPlaybackPosition(val trackKey: String, val positionMs: Long, val segmentIndex: Int? = null)
+@Keep internal data class ServerPosition(val chapterUrl: String, val chapterIndex: Int, val chapterTitle: String?, val scrollPosition: Double, val anchor: NovelAnchor?, val updatedAt: Long = 0, val manga: ServerMangaPosition? = null, val positionMs: Long? = null, val playback: ServerPlaybackPosition? = null)
 @Keep internal data class ServerNovelState(val shelfId: String, val sourceId: String, val bookUrl: String, val sourceVersion: Long, val version: Long, val progress: ServerPosition?)
 @Keep internal data class NovelWrite(
     val sourceId: String, val bookUrl: String, val sourceVersion: Long, val expectedVersion: Long, val operationId: String,
-    val chapterUrl: String, val chapterIndex: Int, val chapterTitle: String, val anchor: NovelAnchor,
+    val chapterUrl: String, val chapterIndex: Int, val chapterTitle: String, val anchor: NovelAnchor?,
     val expectedLegacyAt: Long?,
+    val manga: ServerMangaPosition? = null,
+    val playback: ServerPlaybackPosition? = null,
+    val medium: String? = null,
 )
 @Keep internal data class NovelReply(val state: ServerNovelState, val applied: Boolean, val acknowledgedVersion: Long?)
 @Keep internal data class ServerBody(val content: String, val revision: String)
 @Keep internal data class ServerToc(val chapters: List<ServerChapter>, val state: ServerNovelState)
+@Keep internal data class OfflineTrack(val key: String, val mime: String?)
+@Keep internal data class OfflinePlayback(val tracks: List<OfflineTrack>)
 @Keep internal data class NovelQueue(val head: NovelWrite, val tail: NovelWrite? = null, val conflict: ServerNovelState? = null)
 
 @Entity(tableName = "records")
@@ -94,9 +103,51 @@ internal class ServerReadingStorage private constructor(context: Context) {
         catch (error: Throwable) { file.failWrite(stream); throw error }
     }
 
+    suspend fun manga(connection: ServerConnection, book: ServerBook, chapter: String): ServerMangaManifest? =
+        get("manga/${identity(connection, book)}/${digest(chapter)}", ServerMangaManifest::class.java)
+
+    suspend fun saveManga(connection: ServerConnection, book: ServerBook, chapter: String, manifest: ServerMangaManifest) =
+        put("manga/${identity(connection, book)}/${digest(chapter)}", manifest)
+
+    suspend fun playback(connection: ServerConnection, book: ServerBook, chapter: String): OfflinePlayback? =
+        get("playback/${identity(connection, book)}/${digest(chapter)}", OfflinePlayback::class.java)
+
+    suspend fun savePlayback(connection: ServerConnection, book: ServerBook, chapter: String, manifest: OfflinePlayback) =
+        put("playback/${identity(connection, book)}/${digest(chapter)}", manifest)
+
+    fun trackFile(connection: ServerConnection, book: ServerBook, chapter: String, key: String): File =
+        File(files, "${identity(connection, book)}/playback/${digest(chapter)}/${digest(key)}")
+
+    fun saveTrack(file: File, input: InputStream, limit: Long): Long {
+        file.parentFile?.mkdirs()
+        val destination = AtomicFile(file)
+        val write = destination.startWrite()
+        try {
+            var total = 0L
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                total += count
+                if (total > limit) throw IOException("Offline chapter exceeds the download limit")
+                write.write(buffer, 0, count)
+            }
+            if (total == 0L) throw IOException("Empty media file")
+            destination.finishWrite(write)
+            return total
+        } catch (error: Throwable) {
+            destination.failWrite(write)
+            throw error
+        }
+    }
+
     suspend fun clearDownload(connection: ServerConnection, book: ServerBook) {
-        val identity = identity(connection, book)
-        records.delete("body/$identity/")
+        val identity = shelfIdentity(connection, book)
+        db.withTransaction {
+            records.delete("body/$identity/")
+            records.delete("manga/$identity/")
+            records.delete("playback/$identity/")
+        }
         withContext(Dispatchers.IO) {
             File(files, identity).deleteRecursively()
             BookHelp.clearCache(Book(bookUrl = ServerNovel.nativeBookUrl(connection, book), name = book.name, author = book.author))
@@ -116,7 +167,8 @@ internal class ServerReadingStorage private constructor(context: Context) {
     private suspend fun <T> get(key: String, type: Class<T>): T? = records.get(key)?.let { GSON.fromJson(it, type) }
     private suspend fun put(key: String, value: Any) = records.put(ReadingRecord(key, GSON.toJson(value)))
     private fun instance(connection: ServerConnection) = digest(connection.instanceId)
-    private fun identity(connection: ServerConnection, book: ServerBook) = "${instance(connection)}/${digest(book.shelfId)}/${book.sourceVersion}"
+    private fun shelfIdentity(connection: ServerConnection, book: ServerBook) = "${instance(connection)}/${digest(book.shelfId)}"
+    private fun identity(connection: ServerConnection, book: ServerBook) = "${shelfIdentity(connection, book)}/${book.sourceVersion}"
     private fun queueKey(connection: ServerConnection, shelfId: String) = "queue/${instance(connection)}/$shelfId"
     private fun image(connection: ServerConnection, book: ServerBook, key: String) = AtomicFile(File(files, "${identity(connection, book)}/${digest(key)}"))
 

@@ -28,6 +28,7 @@ import io.legado.app.ui.book.manage.BookshelfManageActivity
 import io.legado.app.ui.book.search.SearchActivity
 import io.legado.app.ui.file.HandleFileContract
 import io.legado.app.ui.main.MainFragmentInterface
+import io.legado.app.ui.main.RemoteLibraryHost
 import io.legado.app.ui.main.MainViewModel
 import io.legado.app.ui.widget.dialog.WaitDialog
 import io.legado.app.utils.checkByIndex
@@ -42,6 +43,8 @@ import io.legado.app.utils.toastOnUi
 
 abstract class BaseBookshelfFragment(layoutId: Int) : VMBaseFragment<BookshelfViewModel>(layoutId),
     MainFragmentInterface {
+
+    protected val remoteHost get() = activity as? RemoteLibraryHost
 
     override val position: Int? get() = arguments?.getInt("position")
 
@@ -90,10 +93,27 @@ abstract class BaseBookshelfFragment(layoutId: Int) : VMBaseFragment<BookshelfVi
 
     override fun onCompatCreateOptionsMenu(menu: Menu) {
         menuInflater.inflate(R.menu.main_bookshelf, menu)
+        remoteHost?.remoteShelf?.let { remote ->
+            val supported = setOf(R.id.menu_search, R.id.menu_update_toc, R.id.menu_add_local, R.id.menu_group_manage, R.id.menu_bookshelf_layout)
+            for (index in 0 until menu.size()) menu.getItem(index).isVisible = menu.getItem(index).itemId in supported
+            menu.findItem(R.id.menu_update_toc).setTitle(R.string.refresh)
+            remote.createMenu(menu)
+        }
     }
 
     override fun onCompatOptionsItemSelected(item: MenuItem) {
         super.onCompatOptionsItemSelected(item)
+        if (remoteHost != null && item.itemId != R.id.menu_bookshelf_layout) {
+            val remote = remoteHost?.remoteShelf ?: return
+            when (item.itemId) {
+                R.id.menu_search -> remote.search()
+                R.id.menu_update_toc -> remote.refreshShelf()
+                R.id.menu_group_manage -> remote.manageGroups()
+                R.id.menu_add_local -> remote.importLocal()
+                else -> remote.onMenu(item)
+            }
+            return
+        }
         when (item.itemId) {
             R.id.menu_remote -> startActivity<RemoteBookActivity>()
             R.id.menu_search -> startActivity<SearchActivity>()
@@ -137,6 +157,7 @@ abstract class BaseBookshelfFragment(layoutId: Int) : VMBaseFragment<BookshelfVi
     abstract fun upSort()
 
     override fun observeLiveBus() {
+        if (remoteHost != null) return
         viewModel.addBookProgressLiveData.observe(this) { count ->
             if (count < 0) {
                 waitDialog.dismiss()
@@ -232,7 +253,7 @@ abstract class BaseBookshelfFragment(layoutId: Int) : VMBaseFragment<BookshelfVi
                     }
                     if (AppConfig.showWaitUpCount != swShowWaitUpBooks.isChecked) {
                         AppConfig.showWaitUpCount = swShowWaitUpBooks.isChecked
-                        activityViewModel.postUpBooksLiveData(true)
+                        if (remoteHost == null) activityViewModel.postUpBooksLiveData(true)
                     }
                     if (AppConfig.showBookshelfFastScroller != swShowBookshelfFastScroller.isChecked) {
                         AppConfig.showBookshelfFastScroller = swShowBookshelfFastScroller.isChecked
@@ -244,14 +265,15 @@ abstract class BaseBookshelfFragment(layoutId: Int) : VMBaseFragment<BookshelfVi
                     }
                     if (bookshelfLayout != rgLayout.getCheckedIndex()) {
                         AppConfig.bookshelfLayout = rgLayout.getCheckedIndex()
-                        if (AppConfig.bookshelfLayout < 2) {
-                            activityViewModel.booksGridRecycledViewPool.clear()
-                        } else {
-                            activityViewModel.booksListRecycledViewPool.clear()
+                        if (remoteHost == null) {
+                            if (AppConfig.bookshelfLayout < 2) activityViewModel.booksGridRecycledViewPool.clear()
+                            else activityViewModel.booksListRecycledViewPool.clear()
                         }
                         recreate = true
                     }
-                    if (recreate) {
+                    if (remoteHost != null) {
+                        remoteHost?.remoteShelf?.applyLayout()
+                    } else if (recreate) {
                         postEvent(EventBus.RECREATE, "")
                     } else if (notifyMain) {
                         postEvent(EventBus.NOTIFY_MAIN, false)

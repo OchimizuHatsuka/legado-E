@@ -10,6 +10,8 @@ import io.legado.app.constant.AppLog
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.exception.NoStackTraceException
+import io.legado.app.model.REMOTE_NOVEL_SCHEME
+import io.legado.app.model.RemoteNovelSession
 import io.legado.app.model.ReadBook
 import io.legado.app.model.localBook.LocalBook
 import io.legado.app.utils.FileDoc
@@ -25,9 +27,31 @@ class TocViewModel(application: Application) : BaseViewModel(application) {
     var chapterListCallBack: ChapterListCallBack? = null
     var bookMarkCallBack: BookmarkCallBack? = null
     var searchKey: String? = null
+    internal var remote: RemoteNovelSession? = null
+        private set
+    internal var mediaDirectory: RemoteMediaDirectory? = null
+        private set
+    val isRemote get() = mediaDirectory != null || bookUrl.startsWith(REMOTE_NOVEL_SCHEME)
+
+    internal fun showMediaDirectory(directory: RemoteMediaDirectory) {
+        mediaDirectory = directory
+        bookUrl = directory.book.bookUrl
+        bookData.value = directory.book
+    }
+
+    internal fun remoteChapters(): List<io.legado.app.data.entities.BookChapter> =
+        mediaDirectory?.chapters ?: remote?.chapters.orEmpty()
 
     fun initBook(bookUrl: String) {
         this.bookUrl = bookUrl
+        if (isRemote) {
+            remote = ReadBook.remoteNovel?.takeIf { it.book.bookUrl == bookUrl }
+            bookData.value = remote?.book?.copy(
+                durChapterIndex = ReadBook.durChapterIndex,
+                durChapterTitle = remote?.chapters?.getOrNull(ReadBook.durChapterIndex)?.title,
+            )
+            return
+        }
         execute {
             appDb.bookDao.getBook(bookUrl)?.let {
                 bookData.postValue(it)

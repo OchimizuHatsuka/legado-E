@@ -9,6 +9,7 @@ import androidx.appcompat.widget.SearchView
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentManager
 import androidx.fragment.app.FragmentStatePagerAdapter
+import androidx.lifecycle.lifecycleScope
 import com.google.android.material.tabs.TabLayout
 import io.legado.app.R
 import io.legado.app.data.appDb
@@ -28,6 +29,7 @@ import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import kotlin.collections.set
+import kotlinx.coroutines.launch
 
 /**
  * 书架界面
@@ -61,7 +63,14 @@ class BookshelfFragment1() : BaseBookshelfFragment(R.layout.fragment_bookshelf1)
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
         setSupportToolbar(binding.titleBar.toolbar)
         initView()
-        initBookGroupData()
+        if (remoteHost != null) {
+            val remote = remoteHost?.remoteShelf ?: return
+            viewLifecycleOwner.lifecycleScope.launch {
+                remote.shelfState.collect { state ->
+                    upGroup(state.groups.ifEmpty { listOf(BookGroup(BookGroup.IdAll, getString(R.string.all))) })
+                }
+            }
+        } else initBookGroupData()
     }
 
     private val selectedGroup: BookGroup?
@@ -78,6 +87,10 @@ class BookshelfFragment1() : BaseBookshelfFragment(R.layout.fragment_bookshelf1)
     }
 
     override fun onQueryTextSubmit(query: String?): Boolean {
+        if (remoteHost != null) {
+            remoteHost?.remoteShelf?.search()
+            return true
+        }
         SearchActivity.start(requireContext(), query)
         return false
     }
@@ -98,7 +111,7 @@ class BookshelfFragment1() : BaseBookshelfFragment(R.layout.fragment_bookshelf1)
                 selectLastTab()
                 for (i in 0 until adapter.count) {
                     tabLayout.getTabAt(i)?.view?.setOnLongClickListener {
-                        showDialogFragment(GroupEditDialog(bookGroups[i]))
+                        if (remoteHost != null) remoteHost?.remoteShelf?.manageGroups() else showDialogFragment(GroupEditDialog(bookGroups[i]))
                         true
                     }
                 }
@@ -155,8 +168,8 @@ class BookshelfFragment1() : BaseBookshelfFragment(R.layout.fragment_bookshelf1)
                 return POSITION_NONE
             }
             val bookSort = group.getRealBookSort()
-            fragment.setEnableRefresh(group.enableRefresh)
-            if (fragment.bookSort != bookSort) {
+            if (fragment.view != null) fragment.setEnableRefresh(group.enableRefresh)
+            if (fragment.view != null && fragment.bookSort != bookSort) {
                 fragment.upBookSort(bookSort)
             }
             return POSITION_UNCHANGED

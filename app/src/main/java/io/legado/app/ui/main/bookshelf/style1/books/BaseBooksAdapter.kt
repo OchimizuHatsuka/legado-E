@@ -17,6 +17,7 @@ abstract class BaseBooksAdapter<VB : ViewBinding>(context: Context) :
         object : DiffUtil.ItemCallback<Book>() {
 
             override fun areItemsTheSame(oldItem: Book, newItem: Book): Boolean {
+                if (context is io.legado.app.ui.main.RemoteLibraryHost) return oldItem.bookUrl == newItem.bookUrl
                 return oldItem.name == newItem.name
                         && oldItem.author == newItem.author
             }

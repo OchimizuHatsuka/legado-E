@@ -6,6 +6,7 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import androidx.preference.Preference
+import androidx.preference.PreferenceGroup
 import io.legado.app.R
 import io.legado.app.base.BaseFragment
 import io.legado.app.constant.EventBus
@@ -28,6 +29,7 @@ import io.legado.app.ui.config.ConfigTag
 import io.legado.app.ui.dict.rule.DictRuleActivity
 import io.legado.app.ui.file.FileManageActivity
 import io.legado.app.ui.main.MainFragmentInterface
+import io.legado.app.ui.main.RemoteLibraryHost
 import io.legado.app.ui.replace.ReplaceRuleActivity
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.getPrefBoolean
@@ -78,6 +80,28 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
         SharedPreferences.OnSharedPreferenceChangeListener {
 
         override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
+            (activity as? RemoteLibraryHost)?.let { host ->
+                addPreferencesFromResource(R.xml.pref_main)
+                showRemotePreferences(preferenceScreen)
+                host.remoteProfile?.let { remote ->
+                    preferenceScreen.addPreference(Preference(requireContext()).apply {
+                        setTitle(remote.addressLabel)
+                        summary = remote.address
+                        isSelectable = false
+                        order = -2
+                    })
+                    preferenceScreen.addPreference(Preference(requireContext()).apply {
+                        setTitle(remote.disconnectLabel)
+                        order = -1
+                        setOnPreferenceClickListener { remote.disconnect(); true }
+                    })
+                }
+                findPreference<NameListPreference>(PreferKey.themeMode)?.setOnPreferenceChangeListener { _, _ ->
+                    view?.post { ThemeConfig.applyDayNight(requireContext()) }
+                    true
+                }
+                return
+            }
             putPrefBoolean(PreferKey.webService, WebService.isRun)
             addPreferencesFromResource(R.xml.pref_main)
             findPreference<SwitchPreference>("webService")?.onLongClick {
@@ -107,6 +131,17 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
                     view?.post { ThemeConfig.applyDayNight(requireContext()) }
                     true
                 }
+            }
+        }
+
+        private fun showRemotePreferences(group: PreferenceGroup) {
+            val available = setOf("bookSourceManage", "bookmark", "themeMode", "theme_setting", "about", "exit")
+            for (index in 0 until group.preferenceCount) {
+                val preference = group.getPreference(index)
+                preference.isVisible = if (preference is PreferenceGroup) {
+                    showRemotePreferences(preference)
+                    (0 until preference.preferenceCount).any { preference.getPreference(it).isVisible }
+                } else preference.key in available
             }
         }
 
@@ -144,11 +179,17 @@ class MyFragment() : BaseFragment(R.layout.fragment_my_config), MainFragmentInte
 
         override fun onPreferenceTreeClick(preference: Preference): Boolean {
             when (preference.key) {
-                "bookSourceManage" -> startActivity<BookSourceActivity>()
+                "bookSourceManage" -> {
+                    val host = activity as? RemoteLibraryHost
+                    if (host != null) host.remoteProfile?.manageSources() else startActivity<BookSourceActivity>()
+                }
                 "replaceManage" -> startActivity<ReplaceRuleActivity>()
                 "dictRuleManage" -> startActivity<DictRuleActivity>()
                 "txtTocRuleManage" -> startActivity<TxtTocRuleActivity>()
-                "bookmark" -> startActivity<AllBookmarkActivity>()
+                "bookmark" -> {
+                    val host = activity as? RemoteLibraryHost
+                    if (host != null) host.remoteProfile?.bookmarks() else startActivity<AllBookmarkActivity>()
+                }
                 "setting" -> startActivity<ConfigActivity> {
                     putExtra("configTag", ConfigTag.OTHER_CONFIG)
                 }

@@ -169,7 +169,9 @@ class ReadBookActivity : BaseReadBookActivity(),
     private val tocActivity =
         registerForActivityResult(TocActivityResult()) {
             it?.let {
-                viewModel.openChapter(it[0] as Int, it[1] as Int)
+                val mark = it.getOrNull(5) as? Long ?: -1L
+                val target = if (mark >= 0 && isRemoteNovel) ReadBook.remoteNovel?.restoreBookmark(mark) else null
+                viewModel.openChapter(target ?: it[0] as Int, if (target != null) 0 else it[1] as Int)
             }
         }
     private val sourceEditActivity =
@@ -435,7 +437,10 @@ class ReadBookActivity : BaseReadBookActivity(),
         val menu = menu ?: return
         val book = ReadBook.book ?: return
         if (isRemoteNovel) {
-            for (i in 0 until menu.size) menu[i].isVisible = remoteMenuItem(menu[i].itemId)
+            for (i in 0 until menu.size) {
+                val item = menu[i]
+                item.isVisible = remoteMenuItem(item.itemId) && (item.itemId != R.id.menu_add_bookmark || ReadBook.remoteNovel?.inBookshelf == true)
+            }
             return
         }
         val onLine = !book.isLocal
@@ -1211,18 +1216,6 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 打开目录
      */
     override fun openChapterList() {
-        if (isRemoteNovel) {
-            val book = ReadBook.book ?: return
-            val chapters = ReadBook.remoteNovelFor(book)?.chapters ?: return
-            AlertDialog.Builder(this)
-                .setTitle(book.name)
-                .setSingleChoiceItems(chapters.map { it.title }.toTypedArray(), ReadBook.durChapterIndex) { dialog, index ->
-                    dialog.dismiss()
-                    viewModel.openChapter(index)
-                }
-                .show()
-            return
-        }
         ReadBook.book?.let {
             tocActivity.launch(it.bookUrl)
         }
@@ -1232,7 +1225,6 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 打开搜索界面
      */
     override fun openSearchActivity(searchWord: String?) {
-        if (isRemoteNovel) return
         val book = ReadBook.book ?: return
         searchContentActivity.launch {
             putExtra("bookUrl", book.bookUrl)
@@ -1653,7 +1645,7 @@ class ReadBookActivity : BaseReadBookActivity(),
         val curTextChapter = ReadBook.curTextChapter ?: return
         binding.searchMenu.updateSearchInfo()
         val searchResultPositions =
-            viewModel.searchResultPositions(curTextChapter, searchResult)
+            viewModel.searchResultPositions(curTextChapter, searchResult) ?: return
         val (pageIndex, lineIndex, charIndex, addLine, charIndex2) = searchResultPositions
         ReadBook.skipToPage(pageIndex) {
             isSelectingSearchResult = true
@@ -1679,6 +1671,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     override fun addBookmark() {
         if (isRemoteNovel) {
             val novel = ReadBook.remoteNovel ?: return
+            if (!novel.inBookshelf) return
             val chapter = ReadBook.curTextChapter ?: return
             val position = ReadBook.durChapterPos
             val note = android.widget.EditText(this)

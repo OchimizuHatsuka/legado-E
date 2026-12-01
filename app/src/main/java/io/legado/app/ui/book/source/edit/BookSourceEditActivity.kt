@@ -116,13 +116,21 @@ class BookSourceEditActivity :
 
     override fun onCompatCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.source_edit, menu)
+        if (intent.hasExtra(RemoteSourceEditor.EXTRA)) hideLocalActions(menu)
         return super.onCompatCreateOptionsMenu(menu)
     }
 
     override fun onMenuOpened(featureId: Int, menu: Menu): Boolean {
         menu.findItem(R.id.menu_login)?.isVisible = !getSource().loginUrl.isNullOrBlank()
         menu.findItem(R.id.menu_auto_complete)?.isChecked = viewModel.autoComplete
+        if (intent.hasExtra(RemoteSourceEditor.EXTRA)) hideLocalActions(menu)
         return super.onMenuOpened(featureId, menu)
+    }
+
+    private fun hideLocalActions(menu: Menu) {
+        for (id in listOf(R.id.menu_debug_source, R.id.menu_clear_cookie, R.id.menu_login, R.id.menu_set_source_variable, R.id.menu_search)) {
+            menu.findItem(id)?.isVisible = false
+        }
     }
 
     private val textEditLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -633,7 +641,8 @@ class BookSourceEditActivity :
     private fun alertGroups() {
         lifecycleScope.launch {
             val groups = withContext(IO) {
-                appDb.bookSourceDao.allGroups()
+                if (intent.hasExtra(RemoteSourceEditor.EXTRA)) viewModel.remoteEditor?.groups().orEmpty()
+                else appDb.bookSourceDao.allGroups()
             }
             selector(groups) { _, s, _ ->
                 sendText(s)

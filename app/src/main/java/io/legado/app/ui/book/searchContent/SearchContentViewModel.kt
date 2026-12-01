@@ -9,6 +9,9 @@ import io.legado.app.data.entities.BookChapter
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.config.AppConfig
+import io.legado.app.model.ReadBook
+import io.legado.app.model.REMOTE_NOVEL_SCHEME
+import io.legado.app.model.RemoteNovelSession
 import io.legado.app.utils.ChineseUtils
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -20,6 +23,8 @@ class SearchContentViewModel(application: Application) : BaseViewModel(applicati
     }
     var bookUrl: String = ""
     var book: Book? = null
+    private var remote: RemoteNovelSession? = null
+    val isRemote get() = bookUrl.startsWith(REMOTE_NOVEL_SCHEME)
     private var contentProcessor: ContentProcessor? = null
     var lastQuery: String = ""
     var searchResultCounts = 0
@@ -28,6 +33,12 @@ class SearchContentViewModel(application: Application) : BaseViewModel(applicati
 
     fun initBook(bookUrl: String, success: () -> Unit) {
         this.bookUrl = bookUrl
+        if (isRemote) {
+            remote = ReadBook.remoteNovel?.takeIf { it.book.bookUrl == bookUrl }
+            book = remote?.book
+            success()
+            return
+        }
         execute {
             book = appDb.bookDao.getBook(bookUrl)
             book?.let {
@@ -38,21 +49,29 @@ class SearchContentViewModel(application: Application) : BaseViewModel(applicati
         }
     }
 
+    fun searchChapters(): List<BookChapter> = if (isRemote) remote?.chapters.orEmpty() else appDb.bookChapterDao.getChapterList(bookUrl)
+
     suspend fun searchChapter(
         query: String,
         chapter: BookChapter
     ): List<SearchResult> {
         val searchResultsWithinChapter: MutableList<SearchResult> = mutableListOf()
         val book = book ?: return searchResultsWithinChapter
-        val chapterContent = BookHelp.getContent(book, chapter) ?: return searchResultsWithinChapter
+        val session = remote
+        val chapterContent = if (isRemote) {
+            val current = ReadBook.curTextChapter?.takeIf { ReadBook.book?.bookUrl == bookUrl && it.chapter.index == chapter.index && it.isCompleted }
+            current?.getContent() ?: session?.cachedContent(chapter)?.replace(Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE), "")
+        } else BookHelp.getContent(book, chapter)
+        chapterContent ?: return searchResultsWithinChapter
         currentCoroutineContext().ensureActive()
-        chapter.title = when (AppConfig.chineseConverterType) {
+        val title = if (isRemote) chapter.title else when (AppConfig.chineseConverterType) {
             1 -> ChineseUtils.t2s(chapter.title)
             2 -> ChineseUtils.s2t(chapter.title)
             else -> chapter.title
         }
         currentCoroutineContext().ensureActive()
-        val mContent = contentProcessor!!.getContent(
+        if (!isRemote) chapter.title = title
+        val mContent = if (isRemote) chapterContent else contentProcessor!!.getContent(
             book, chapter, chapterContent, useReplace = replaceEnabled
         ).toString()
         val positions = searchPosition(mContent, query)
@@ -62,7 +81,7 @@ class SearchContentViewModel(application: Application) : BaseViewModel(applicati
             val result = SearchResult(
                 resultCountWithinChapter = index,
                 resultText = construct.second,
-                chapterTitle = chapter.title,
+                chapterTitle = title,
                 query = query,
                 chapterIndex = chapter.index,
                 queryIndexInResult = construct.first,

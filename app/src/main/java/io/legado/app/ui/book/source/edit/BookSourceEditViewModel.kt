@@ -8,6 +8,7 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.help.ConcurrentRateLimiter.Companion.concurrentRecordMap
+import io.legado.app.help.IntentData
 import io.legado.app.help.RuleComplete
 import io.legado.app.help.config.SourceConfig
 import io.legado.app.help.http.CookieStore
@@ -33,9 +34,19 @@ import kotlinx.coroutines.Dispatchers
 class BookSourceEditViewModel(application: Application) : BaseViewModel(application) {
     var autoComplete = false
     var bookSource: BookSource? = null
+    internal var remoteEditor: RemoteSourceEditor? = null
+        private set
+    private var remoteMode = false
 
     fun initData(intent: Intent, onFinally: () -> Unit) {
+        remoteMode = intent.hasExtra(RemoteSourceEditor.EXTRA)
+        if (remoteMode && remoteEditor == null) remoteEditor = IntentData.get(intent.getStringExtra(RemoteSourceEditor.EXTRA))
         execute {
+            if (remoteMode) {
+                val editor = remoteEditor ?: throw NoStackTraceException(context.getString(R.string.error_no_source))
+                bookSource = editor.load()
+                return@execute
+            }
             val sourceUrl = intent.getStringExtra("sourceUrl")
             var source: BookSource? = null
             if (sourceUrl != null) {
@@ -53,6 +64,12 @@ class BookSourceEditViewModel(application: Application) : BaseViewModel(applicat
         execute {
             if (source.bookSourceUrl.isBlank() || source.bookSourceName.isBlank()) {
                 throw NoStackTraceException(context.getString(R.string.non_null_name_url))
+            }
+            if (remoteMode) {
+                val editor = remoteEditor ?: throw NoStackTraceException(context.getString(R.string.error_no_source))
+                editor.save(source)
+                bookSource = source
+                return@execute source
             }
             val oldSource = bookSource ?: BookSource()
             if (!source.equal(oldSource)) {
@@ -112,6 +129,7 @@ class BookSourceEditViewModel(application: Application) : BaseViewModel(applicat
     suspend fun importSource(text: String): BookSource {
         return when {
             text.isAbsUrl() -> {
+                if (remoteMode) throw NoStackTraceException(context.getString(R.string.import_on_line))
                 val text1 = okHttpClient.newCallStrResponse { url(text) }.body
                 importSource(text1!!)
             }

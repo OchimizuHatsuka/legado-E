@@ -79,6 +79,12 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) {
         setSupportToolbar(binding.titleBar.toolbar)
         initRecyclerView()
+        if (remoteHost != null) {
+            remoteHost?.remoteShelf?.let { remote ->
+                viewLifecycleOwner.lifecycleScope.launch { remote.shelfState.collect { showRemoteShelf() } }
+            }
+            return
+        }
         initBookGroupData()
         initBooksData()
     }
@@ -87,6 +93,11 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
         binding.rvBookshelf.setEdgeEffectColor(primaryColor)
         binding.refreshLayout.setColorSchemeColors(accentColor)
         binding.refreshLayout.setOnRefreshListener {
+            if (remoteHost != null) {
+                binding.refreshLayout.isRefreshing = false
+                remoteHost?.remoteShelf?.refreshShelf()
+                return@setOnRefreshListener
+            }
             binding.refreshLayout.isRefreshing = false
             activityViewModel.upToc(books, onlyUpdateRead)
         }
@@ -159,6 +170,10 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
     }
 
     private fun initBooksData() {
+        if (remoteHost != null) {
+            showRemoteShelf()
+            return
+        }
         if (groupId == BookGroup.IdRoot) {
             if (isAdded) {
                 binding.titleBar.title = getString(R.string.bookshelf)
@@ -221,6 +236,34 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
         }
     }
 
+    private fun showRemoteShelf() {
+        val state = remoteHost?.remoteShelf?.shelfState?.value ?: return
+        bookGroups = state.groups
+        if (groupId != BookGroup.IdRoot && bookGroups.none { it.groupId == groupId }) groupId = BookGroup.IdRoot
+        val group = bookGroups.firstOrNull { it.groupId == groupId }
+        binding.titleBar.title = group?.let { "${getString(R.string.bookshelf)}(${it.groupName})" } ?: getString(R.string.bookshelf)
+        val visible = state.books.filter { book ->
+            val memberships = state.memberships[book.bookUrl].orEmpty()
+            when (groupId) {
+                BookGroup.IdRoot -> memberships.isEmpty() || bookGroups.isEmpty()
+                BookGroup.IdAll -> true
+                else -> groupId in memberships
+            }
+        }
+        books = when (group?.getRealBookSort() ?: AppConfig.bookshelfSort) {
+            2 -> visible.sortedWith { first, second -> first.name.cnCompare(second.name) }
+            5 -> visible.sortedWith { first, second -> first.author.cnCompare(second.author) }
+            else -> visible
+        }
+        itemCount = getItemCount()
+        if (bookshelfLayout >= 2) totalRows = (itemCount + bookshelfLayout - 1) / bookshelfLayout
+        booksAdapter.updateItems(groupId)
+        binding.tvEmptyMsg.text = state.message ?: getString(R.string.bookshelf_empty)
+        binding.tvEmptyMsg.isGone = state.message == null && (state.loading || itemCount > 0)
+        binding.refreshLayout.isRefreshing = state.loading
+        binding.refreshLayout.isEnabled = true
+    }
+
     fun back(): Boolean {
         if (groupId != BookGroup.IdRoot) {
             groupId = BookGroup.IdRoot
@@ -249,7 +292,7 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
 
     override fun onItemClick(item: Any) {
         when (item) {
-            is Book -> startActivityForBook(item)
+            is Book -> if (remoteHost != null) remoteHost?.remoteShelf?.read(item) else startActivityForBook(item)
 
             is BookGroup -> {
                 groupId = item.groupId
@@ -259,6 +302,11 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
     }
 
     override fun onItemLongClick(item: Any) {
+        if (remoteHost != null) {
+            val remote = remoteHost?.remoteShelf ?: return
+            if (item is Book) remote.manage(item) else if (item is BookGroup) remote.manageGroups()
+            return
+        }
         when (item) {
             is Book -> startActivity<BookInfoActivity> {
                 putExtra("name", item.name)
@@ -270,8 +318,11 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
     }
 
     override fun isUpdate(bookUrl: String): Boolean {
-        return activityViewModel.isUpdate(bookUrl)
+        return remoteHost == null && activityViewModel.isUpdate(bookUrl)
     }
+
+    override fun sameBook(first: Book, second: Book): Boolean = if (remoteHost != null) first.bookUrl == second.bookUrl
+        else super<BaseBooksAdapter.CallBack>.sameBook(first, second)
 
     fun getItemCount(): Int {
         return if (groupId == BookGroup.IdRoot) {
@@ -290,6 +341,7 @@ class BookshelfFragment2() : BaseBookshelfFragment(R.layout.fragment_bookshelf2)
 
     @SuppressLint("NotifyDataSetChanged")
     override fun observeLiveBus() {
+        if (remoteHost != null) return
         super.observeLiveBus()
         observeEvent<String>(EventBus.UP_BOOKSHELF) {
             booksAdapter.notification(it)

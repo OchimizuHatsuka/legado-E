@@ -10,19 +10,23 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.Bookmark
 import io.legado.app.databinding.DialogBookmarkBinding
 import io.legado.app.lib.theme.primaryColor
+import io.legado.app.model.ReadBook
+import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.setLayout
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import io.legado.app.utils.visible
 import kotlinx.coroutines.Dispatchers.IO
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class BookmarkDialog() : BaseDialogFragment(R.layout.dialog_bookmark, true) {
 
-    constructor(bookmark: Bookmark, editPos: Int = -1) : this() {
+    constructor(bookmark: Bookmark, editPos: Int = -1, remoteBookUrl: String? = null) : this() {
         arguments = Bundle().apply {
             putInt("editPos", editPos)
             putParcelable("bookmark", bookmark)
+            putString("remoteBookUrl", remoteBookUrl)
         }
     }
 
@@ -47,6 +51,26 @@ class BookmarkDialog() : BaseDialogFragment(R.layout.dialog_bookmark, true) {
             return
         }
         val editPos = arguments.getInt("editPos", -1)
+        val remoteUrl = arguments.getString("remoteBookUrl")
+        fun mutate(remove: Boolean) {
+            binding.tvOk.isEnabled = false
+            binding.tvFooterLeft.isEnabled = false
+            viewLifecycleOwner.lifecycleScope.launch {
+                try {
+                    if (remoteUrl != null) {
+                        val session = ReadBook.remoteNovel?.takeIf { it.book.bookUrl == remoteUrl }
+                            ?: throw IllegalStateException(getString(R.string.no_book))
+                        if (remove) session.deleteBookmark(bookmark) else session.editBookmark(bookmark)
+                        parentFragmentManager.setFragmentResult(REMOTE_RESULT, Bundle.EMPTY)
+                    } else withContext(IO) {
+                        if (remove) appDb.bookmarkDao.delete(bookmark) else appDb.bookmarkDao.insert(bookmark)
+                    }
+                    dismiss()
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { toastOnUi(e.message ?: getString(R.string.error)) }
+                finally { binding.tvOk.isEnabled = true; binding.tvFooterLeft.isEnabled = true }
+            }
+        }
         binding.tvFooterLeft.visible(editPos >= 0)
         binding.run {
             tvChapterName.text = bookmark.chapterName
@@ -58,22 +82,14 @@ class BookmarkDialog() : BaseDialogFragment(R.layout.dialog_bookmark, true) {
             tvOk.setOnClickListener {
                 bookmark.bookText = editBookText.text?.toString() ?: ""
                 bookmark.content = editContent.text?.toString() ?: ""
-                lifecycleScope.launch {
-                    withContext(IO) {
-                        appDb.bookmarkDao.insert(bookmark)
-                    }
-                    dismiss()
-                }
+                mutate(remove = false)
             }
             tvFooterLeft.setOnClickListener {
-                lifecycleScope.launch {
-                    withContext(IO) {
-                        appDb.bookmarkDao.delete(bookmark)
-                    }
-                    dismiss()
-                }
+                mutate(remove = true)
             }
         }
     }
+
+    companion object { const val REMOTE_RESULT = "remote_bookmark_updated" }
 
 }

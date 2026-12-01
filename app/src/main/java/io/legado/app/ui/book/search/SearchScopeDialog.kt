@@ -21,8 +21,10 @@ import io.legado.app.lib.theme.primaryColor
 import io.legado.app.utils.applyTint
 import io.legado.app.utils.flowWithLifecycleAndDatabaseChange
 import io.legado.app.utils.setLayout
+import io.legado.app.utils.toastOnUi
 import io.legado.app.utils.viewbindingdelegate.viewBinding
 import kotlinx.coroutines.Dispatchers.IO
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
@@ -35,10 +37,12 @@ class SearchScopeDialog : BaseDialogFragment(R.layout.dialog_search_scope) {
 
     private val binding by viewBinding(DialogSearchScopeBinding::bind)
     private var sourceFlowJob: Job? = null
+    private var remoteSources: List<BookSourcePart>? = null
     val callback: Callback get() = parentFragment as? Callback ?: activity as Callback
     var groups: List<String> = emptyList()
     val screenSources = arrayListOf<BookSourcePart>()
     var screenText: String? = null
+    private val remoteScope get() = callback.isRemoteSearchScope
 
     val adapter by lazy {
         RecyclerAdapter()
@@ -108,6 +112,19 @@ class SearchScopeDialog : BaseDialogFragment(R.layout.dialog_search_scope) {
 
     private fun initData() {
         lifecycleScope.launch {
+            if (remoteScope) {
+                val remote = try { callback.remoteSearchSources() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    toastOnUi(e.message ?: getString(R.string.error))
+                    dismiss()
+                    return@launch
+                }
+                remoteSources = remote
+                groups = remote.mapNotNull { it.bookSourceGroup }.filter { it.isNotBlank() }.distinct()
+                upData()
+                return@launch
+            }
             groups = withContext(IO) {
                 appDb.bookSourceDao.allEnabledGroups()
             }
@@ -127,6 +144,15 @@ class SearchScopeDialog : BaseDialogFragment(R.layout.dialog_search_scope) {
     @SuppressLint("NotifyDataSetChanged")
     private fun upBookSource(searchKey: String? = null) {
         sourceFlowJob?.cancel()
+        remoteSources?.let { sources ->
+            screenSources.clear()
+            screenSources += sources.filter {
+                searchKey.isNullOrBlank() || it.bookSourceName.contains(searchKey, true) || it.bookSourceUrl.contains(searchKey, true)
+            }
+            adapter.notifyDataSetChanged()
+            return
+        }
+        if (remoteScope) return
         sourceFlowJob = lifecycleScope.launch {
             when {
                 searchKey.isNullOrEmpty() -> {
@@ -244,6 +270,8 @@ class SearchScopeDialog : BaseDialogFragment(R.layout.dialog_search_scope) {
     }
 
     interface Callback {
+        val isRemoteSearchScope: Boolean get() = false
+        suspend fun remoteSearchSources(): List<BookSourcePart> = emptyList()
 
         /**
          * 搜索范围确认

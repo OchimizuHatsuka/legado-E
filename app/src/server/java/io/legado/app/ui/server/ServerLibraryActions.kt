@@ -1,11 +1,8 @@
 package io.legado.app.ui.server
 
 import android.content.Context
-import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ListView
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import io.legado.app.R
@@ -21,6 +18,7 @@ internal class ServerLibraryActions(
     private val client: ServerLibraryClient,
     private val connection: ServerConnection,
     private val changed: () -> Unit,
+    private val switchSearch: (ServerBook) -> Unit,
     private val read: (ServerBook, ServerBookmark?) -> Unit,
 ) {
     private fun label(id: Int) = context.getString(id)
@@ -31,79 +29,7 @@ internal class ServerLibraryActions(
         catch (error: Exception) { Toast.makeText(context, error.message ?: label(R.string.server_request_failed), Toast.LENGTH_LONG).show() }
     }
 
-    fun search(switching: ServerBook? = null) {
-        val initial = switching?.name.orEmpty()
-        val query = input(R.string.server_search, initial)
-        AlertDialog.Builder(context).setTitle(if (switching == null) R.string.server_search else R.string.server_switch_source)
-            .setView(query).setNegativeButton(android.R.string.cancel, null).setPositiveButton(android.R.string.ok) { _, _ ->
-                val keyword = query.text.toString().trim()
-                if (keyword.isNotBlank()) searchResults(keyword, switching)
-            }.show()
-    }
-
-    private fun searchResults(keyword: String, switching: ServerBook?) {
-        val results = LinkedHashMap<Pair<String, String>, ServerSearchResult>()
-        val labels = ArrayAdapter<String>(context, android.R.layout.simple_list_item_1)
-        val list = ListView(context).apply { adapter = labels }
-        val status = TextView(context).apply { setText(R.string.server_searching) }
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(status)
-            addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-        }
-        val dialog = AlertDialog.Builder(context).setTitle(keyword).setView(box)
-            .setNegativeButton(android.R.string.cancel, null).create()
-        var complete = false
-        val search = perform {
-            client.search(connection, keyword).collect { event ->
-                for (result in event.items) {
-                    val key = result.sourceId to result.bookUrl
-                    if (switching != null && key == (switching.sourceId to switching.bookUrl)) continue
-                    if (results.putIfAbsent(key, result) == null) labels.add(result.label())
-                }
-                if (event.total > 0) status.text = context.getString(R.string.server_search_progress, event.completed, event.total)
-            }
-            complete = true
-            status.text = context.getString(R.string.server_result_count, results.size)
-        }
-        dialog.setOnDismissListener { if (!complete) search.cancel() }
-        list.setOnItemClickListener { _, _, index, _ ->
-            results.values.elementAtOrNull(index)?.let { result -> dialog.dismiss(); preview(result, switching) }
-        }
-        dialog.show()
-        dialog.window?.setLayout(-1, (context.resources.displayMetrics.heightPixels * 0.7).toInt())
-    }
-
-    fun discovery() = perform {
-        val sources = client.discoverySources(connection)
-        choose(R.string.server_discover, sources.map { it.second }) { index -> categories(sources[index].first) }
-    }
-
-    private fun categories(sourceId: String): Job = perform {
-        val rows = client.discovery(connection, sourceId).flatMap(::flatten)
-            .filter { it.action != null && (it.options.isNotEmpty() || it.type == "button") || it.url != null && !it.url.trimStart().startsWith("{{") }
-        choose(R.string.server_discover, rows.map { listOfNotNull(it.title, it.selected).joinToString(" · ") }) { index ->
-            val category = rows[index]
-            if (category.action != null && category.type == "button") {
-                perform { client.discoveryAction(connection, sourceId, category, ""); categories(sourceId) }
-            } else if (category.options.isNotEmpty() && category.action != null) {
-                choose(R.string.server_discover, category.options) { option ->
-                    perform { client.discoveryAction(connection, sourceId, category, category.options[option]); categories(sourceId) }
-                }
-            } else if (category.url != null) discoveryPage(sourceId, category, 1)
-        }
-    }
-
-    private fun discoveryPage(sourceId: String, row: ServerCategory, page: Int): Job = perform {
-        val books = client.discoverBooks(connection, sourceId, requireNotNull(row.url), page)
-        val actions = books.map { it.label() } + if (books.isEmpty()) emptyList() else listOf(label(R.string.server_next_results))
-        choose(R.string.server_discover, actions) { index ->
-            if (index == books.size) discoveryPage(sourceId, row, page + 1)
-            else preview(books[index])
-        }
-    }
-
-    private fun preview(result: ServerSearchResult, switching: ServerBook? = null) = perform {
+    fun preview(result: ServerSearchResult, switching: ServerBook? = null) = perform {
         val details = client.details(connection, result)
         AlertDialog.Builder(context).setTitle(details.optString("name", result.name))
             .setMessage(listOfNotNull(result.author, details.optString("intro").takeIf(String::isNotBlank)).joinToString("\n\n"))
@@ -126,7 +52,7 @@ internal class ServerLibraryActions(
                 0 -> editBook(book)
                 1 -> memberships(book)
                 2 -> perform { client.setCompleted(connection, book, !book.completed); changed() }
-                3 -> search(book)
+                3 -> switchSearch(book)
                 4 -> perform { markList(client.bookmarks(connection, book.shelfId), book) { bookActions(book) } }
                 5 -> confirm(R.string.server_remove_book, book.name) { perform { client.removeBook(connection, book); changed() } }
             }
@@ -145,7 +71,7 @@ internal class ServerLibraryActions(
             }.show()
     }
 
-    private fun memberships(book: ServerBook) = perform {
+    fun memberships(book: ServerBook) = perform {
         val groups = client.groups(connection)
         val selected = book.groupIds.toMutableSet()
         AlertDialog.Builder(context).setTitle(R.string.server_groups)
@@ -233,6 +159,4 @@ internal class ServerLibraryActions(
     }
 
     private fun input(hint: Int, initial: String) = EditText(context).apply { setHint(hint); setText(initial); setSingleLine() }
-    private fun flatten(category: ServerCategory): List<ServerCategory> = listOf(category) + category.children.flatMap(::flatten)
-    private fun ServerSearchResult.label() = listOfNotNull(name, author, sourceId).joinToString(" · ")
 }

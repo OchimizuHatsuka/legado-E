@@ -15,11 +15,13 @@ import io.legado.app.R
 import io.legado.app.base.VMBaseActivity
 import io.legado.app.data.entities.Book
 import io.legado.app.databinding.ActivityChapterListBinding
+import io.legado.app.help.IntentData
 import io.legado.app.help.book.isLocalTxt
 import io.legado.app.help.config.AppConfig
 import io.legado.app.lib.theme.accentColor
 import io.legado.app.lib.theme.primaryTextColor
 import io.legado.app.model.ReadBook
+import io.legado.app.model.REMOTE_NOVEL_SCHEME
 import io.legado.app.ui.about.AppLogDialog
 import io.legado.app.ui.book.toc.rule.TxtTocRuleDialog
 import io.legado.app.ui.file.HandleFileContract
@@ -43,6 +45,8 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
     private var menu: Menu? = null
     private var searchView: SearchView? = null
     private val waitDialog by lazy { WaitDialog(this) }
+    private val remoteMedia get() = intent.hasExtra("remoteMediaDirectory")
+    private val remoteBook get() = remoteMedia || intent.getStringExtra("bookUrl")?.startsWith(REMOTE_NOVEL_SCHEME) == true
     private val exportDir = registerForActivityResult(HandleFileContract()) {
         it.uri?.let { uri ->
             when (it.requestCode) {
@@ -53,6 +57,11 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
     }
 
     override fun onActivityCreated(savedInstanceState: Bundle?) {
+        if (remoteMedia) {
+            val directory = viewModel.mediaDirectory ?: IntentData.get<RemoteMediaDirectory>(intent.getStringExtra("remoteMediaDirectory"))
+            if (directory == null) { finish(); return }
+            viewModel.showMediaDirectory(directory)
+        }
         tabLayout = binding.titleBar.findViewById(R.id.tab_layout)
         tabLayout.isTabIndicatorFullWidth = false
         tabLayout.setSelectedTabIndicatorColor(accentColor)
@@ -60,7 +69,7 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
         tabLayout.setupWithViewPager(binding.viewPager)
         tabLayout.tabGravity = TabLayout.GRAVITY_CENTER
         viewModel.bookData.observe(this) {
-            menu?.setGroupVisible(R.id.menu_group_text, it.isLocalTxt)
+            menu?.setGroupVisible(R.id.menu_group_text, !remoteBook && it.isLocalTxt)
         }
         intent.getStringExtra("bookUrl")?.let {
             viewModel.initBook(it)
@@ -102,6 +111,7 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
                 }
             }
         }
+        if (remoteBook) hideLocalRules(menu)
         return super.onCompatCreateOptionsMenu(menu)
     }
 
@@ -121,7 +131,15 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
             AppConfig.tocCountWords
         menu.findItem(R.id.menu_split_long_chapter)?.isChecked =
             viewModel.bookData.value?.getSplitLongChapter() == true
+        if (remoteBook) hideLocalRules(menu)
         return super.onMenuOpened(featureId, menu)
+    }
+
+    private fun hideLocalRules(menu: Menu) {
+        menu.setGroupVisible(R.id.menu_group_text, false)
+        menu.findItem(R.id.menu_reverse_toc)?.isVisible = false
+        menu.findItem(R.id.menu_use_replace)?.isVisible = false
+        menu.setGroupVisible(R.id.menu_group_bookmark, false)
     }
 
     override fun onCompatOptionsItemSelected(item: MenuItem): Boolean {
@@ -203,7 +221,7 @@ class TocActivity : VMBaseActivity<ActivityChapterListBinding, TocViewModel>(),
         }
 
         override fun getCount(): Int {
-            return 2
+            return if (remoteMedia) 1 else 2
         }
 
         override fun getPageTitle(position: Int): CharSequence {

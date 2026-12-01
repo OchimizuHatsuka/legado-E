@@ -29,8 +29,7 @@ abstract class BaseBooksAdapter<VH : RecyclerView.ViewHolder>(
         override fun areItemsTheSame(oldItem: Any, newItem: Any): Boolean {
             return when {
                 oldItem is Book && newItem is Book -> {
-                    oldItem.name == newItem.name
-                            && oldItem.author == newItem.author
+                    callBack.sameBook(oldItem, newItem)
                 }
 
                 oldItem is BookGroup && newItem is BookGroup -> {
@@ -158,6 +157,7 @@ abstract class BaseBooksAdapter<VH : RecyclerView.ViewHolder>(
 
 
     interface CallBack {
+        fun sameBook(first: Book, second: Book): Boolean = first.name == second.name && first.author == second.author
         fun onItemClick(item: Any)
         fun onItemLongClick(item: Any)
         fun isUpdate(bookUrl: String): Boolean

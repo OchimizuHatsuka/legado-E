@@ -14,7 +14,6 @@ import io.legado.app.R
 import io.legado.app.base.VMBaseActivity
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.EventBus
-import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.databinding.ActivitySearchContentBinding
@@ -24,6 +23,7 @@ import io.legado.app.help.book.isLocal
 import io.legado.app.lib.theme.bottomBackground
 import io.legado.app.lib.theme.getPrimaryTextColor
 import io.legado.app.lib.theme.primaryTextColor
+import io.legado.app.model.REMOTE_NOVEL_SCHEME
 import io.legado.app.ui.widget.recycler.UpLinearLayoutManager
 import io.legado.app.ui.widget.recycler.VerticalDivider
 import io.legado.app.utils.ColorUtils
@@ -80,6 +80,9 @@ class SearchContentActivity :
 
     override fun onCompatCreateOptionsMenu(menu: Menu): Boolean {
         menuInflater.inflate(R.menu.content_search, menu)
+        if (intent.getStringExtra("bookUrl")?.startsWith(REMOTE_NOVEL_SCHEME) == true) {
+            menu.findItem(R.id.menu_enable_replace)?.isVisible = false
+        }
         return super.onCompatCreateOptionsMenu(menu)
     }
 
@@ -204,9 +207,9 @@ class SearchContentActivity :
         searchJob = lifecycleScope.launch(IO) {
             initJob?.join()
             kotlin.runCatching {
-                appDb.bookChapterDao.getChapterList(viewModel.bookUrl).forEach { bookChapter ->
+                viewModel.searchChapters().forEach { bookChapter ->
                     ensureActive()
-                    val searchResults = if (isLocalBook
+                    val searchResults = if (viewModel.isRemote || isLocalBook
                         || viewModel.cacheChapterNames.contains(bookChapter.getFileName())
                     ) {
                         viewModel.searchChapter(query, bookChapter)

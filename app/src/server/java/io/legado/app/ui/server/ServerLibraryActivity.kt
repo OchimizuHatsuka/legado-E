@@ -2,48 +2,99 @@ package io.legado.app.ui.server
 
 import android.content.Intent
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
+import androidx.viewbinding.ViewBinding
 import io.legado.app.BuildConfig
 import io.legado.app.R
+import io.legado.app.base.BaseActivity
 import io.legado.app.model.EXTRA_REMOTE_NOVEL
 import io.legado.app.model.ReadBook
 import io.legado.app.ui.book.read.ReadBookActivity
 import io.legado.app.receiver.NetworkChangedListener
+import io.legado.app.ui.main.RemoteLibraryHost
+import io.legado.app.ui.book.search.SearchScope
+import io.legado.app.ui.book.search.SearchScopeDialog
+import io.legado.app.ui.book.toc.RemoteMediaTocResult
+import io.legado.app.ui.main.RemoteExplore
+import io.legado.app.ui.main.RemoteProfile
+import io.legado.app.ui.main.RemoteShelf
+import io.legado.app.utils.GSON
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import java.io.IOException
 
-class ServerLibraryActivity : ComponentActivity() {
+class ServerLibraryActivity : BaseActivity<ViewBinding>(), RemoteLibraryHost, SearchScopeDialog.Callback {
+    private val container by lazy { FrameLayout(this) }
+    override val binding = ViewBinding { container }
     private val store by lazy { ServerConnectionStore(this) }
     private val cache by lazy { ServerReadingStorage.get(this) }
     private val client = ServerLibraryClient()
     private val network by lazy { NetworkChangedListener(this) }
     private var pairedConnection: ServerConnection? = null
     private var download: Job? = null
+    private var openingBook: Job? = null
     private var conflictDialog: AlertDialog? = null
-    private var selectedGroup: Long? = null
-    private var refreshShelf: Button? = null
+    private var home: ServerHomeView? = null
+    override val remoteShelf: RemoteShelf? get() = home
+    override val remoteExplore: RemoteExplore? get() = home?.browse
+    override val remoteProfile: RemoteProfile? get() = home
+    override val isRemoteSearchScope = true
+    override fun onSearchScopeOk(searchScope: SearchScope) { home?.browse?.changeScope(searchScope) }
+    override suspend fun remoteSearchSources(): List<io.legado.app.data.entities.BookSourcePart> =
+        pairedConnection?.let { client.searchSources(it) }.orEmpty()
+    private var restoredTab: Int? = null
     private lateinit var screen: LinearLayout
+    private lateinit var pairingView: ScrollView
     private lateinit var status: TextView
+    private var directoryBook: ServerBook? = null
+    private val sourceManager = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) {
+            home?.refreshDiscovery()
+            result.data?.getStringExtra("serverSource")?.let { home?.browse?.search(it) }
+        }
+    }
+    private val directory = registerForActivityResult(RemoteMediaTocResult()) { chapter ->
+        val selected = directoryBook
+        directoryBook = null
+        val paired = pairedConnection
+        if (chapter != null && selected != null && paired != null) requestOpen(paired, selected, chapter = chapter)
+    }
+    private val localUpload = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val paired = pairedConnection
+        if (uri != null && paired != null) runRequest(emptyList()) {
+            val filename = withContext(Dispatchers.IO) {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                    if (it.moveToFirst()) it.getString(0) else null
+                }
+            }
+            if (filename?.substringAfterLast('.')?.lowercase() !in setOf("txt", "epub")) throw ServerClientException(R.string.server_local_format)
+            client.uploadLocalBook(paired, contentResolver, uri, requireNotNull(filename))
+            home?.showMessage(getString(R.string.server_local_uploaded))
+            home?.refreshShelf()
+        }
+    }
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    override fun onActivityCreated(savedInstanceState: Bundle?) {
         screen = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val padding = (16 * resources.displayMetrics.density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(screen) { view, insets ->
@@ -51,10 +102,27 @@ class ServerLibraryActivity : ComponentActivity() {
             view.setPadding(bars.left + padding, bars.top + padding, bars.right + padding, bars.bottom + padding)
             insets
         }
-        setContentView(ScrollView(this).apply { addView(screen) })
+        pairingView = ScrollView(this).apply { addView(screen) }
+        showView(pairingView)
+        onBackPressedDispatcher.addCallback(this) {
+            if (home?.back() != true) finish()
+        }
         reset()
         network.onNetworkChanged = { lifecycleScope.launch { pairedConnection?.let { uploadPending(it, false) } } }
         network.register()
+        if (savedInstanceState?.containsKey(SELECTED_TAB) == true) {
+            directoryBook = savedInstanceState.getString(DIRECTORY_BOOK)?.let { GSON.fromJson(it, ServerBook::class.java) }
+            restoredTab = savedInstanceState.getInt(SELECTED_TAB)
+            // Restore the pager container before the FragmentManager starts its saved views.
+            val connection = runCatching { runBlocking(Dispatchers.IO) { store.read() } }.getOrNull()
+            if (connection != null) {
+                showBookshelf(connection)
+                return
+            }
+            supportFragmentManager.beginTransaction().also { transaction ->
+                supportFragmentManager.fragments.forEach(transaction::remove)
+            }.commitNowAllowingStateLoss()
+        }
         lifecycleScope.launch {
             val connection = try {
                 withContext(Dispatchers.IO) { store.read() }
@@ -69,6 +137,12 @@ class ServerLibraryActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        home?.tab()?.let { outState.putInt(SELECTED_TAB, it) }
+        directoryBook?.let { outState.putString(DIRECTORY_BOOK, GSON.toJson(it)) }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onResume() {
         super.onResume()
         lifecycleScope.launch { pairedConnection?.let { uploadPending(it, true) } }
@@ -76,10 +150,11 @@ class ServerLibraryActivity : ComponentActivity() {
 
     override fun onRestart() {
         super.onRestart()
-        refreshShelf?.takeIf { it.isEnabled }?.performClick()
+        home?.refreshShelf()
     }
 
     override fun onDestroy() {
+        home?.dispose(removePages = false)
         network.unRegister()
         super.onDestroy()
     }
@@ -92,7 +167,9 @@ class ServerLibraryActivity : ComponentActivity() {
     }
 
     private fun showPairing(initialMessage: Int? = null) {
-        refreshShelf = null
+        home?.dispose()
+        home = null
+        showView(pairingView)
         reset()
         initialMessage?.let(status::setText)
         screen.addView(TextView(this).apply { setText(R.string.server_pairing_hint) })
@@ -122,105 +199,84 @@ class ServerLibraryActivity : ComponentActivity() {
     }
 
     private fun showBookshelf(paired: ServerConnection) {
+        if (pairedConnection === paired && home != null) {
+            home?.refreshShelf()
+            return
+        }
         pairedConnection = paired
-        reset()
-        screen.addView(TextView(this).apply { text = paired.url })
-        val refresh = Button(this).apply { setText(R.string.server_refresh) }
-        refreshShelf = refresh
-        val disconnect = Button(this).apply { setText(R.string.server_disconnect) }
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val actions = ServerLibraryActions(this, lifecycleScope, client, paired, { showBookshelf(paired) }) { book, mark ->
-            runRequest(emptyList()) { openBook(paired, book, mark) }
-        }
-        val tools = LinearLayout(this)
-        fun tool(title: Int, action: () -> Unit) = Button(this).apply {
-            setText(title); setOnClickListener { action() }
-            tools.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        tool(R.string.server_search) { actions.search() }
-        tool(R.string.server_discover) { actions.discovery() }
-        tool(R.string.server_bookmarks) { actions.bookmarkOverview() }
-        tool(R.string.server_groups) { actions.manageGroups() }
-        screen.addView(tools)
-        val filter = Button(this).apply { setText(R.string.server_group_filter) }
-        screen.addView(filter)
-        screen.addView(refresh)
-        screen.addView(disconnect)
-        screen.addView(list)
-        refresh.setOnClickListener {
-            runRequest(listOf(refresh, disconnect)) {
-                val books = try {
-                    client.bookshelf(paired).also { cache.saveShelf(paired, it) }
-                } catch (error: IOException) {
-                    if (error is ServerClientException && error.status?.let { it in 400..499 } != false) throw error
-                    val saved = cache.shelf(paired) ?: throw error
-                    status.setText(R.string.server_offline_shelf)
-                    saved
-                }
-                list.removeAllViews()
-                val groups = try { client.groups(paired).also { cache.saveGroups(paired, it) } } catch (_: IOException) { cache.groups(paired) }
-                val hidden = groups.filter { it.hidden }.map { it.id }.toSet()
-                if (selectedGroup != null && groups.none { it.id == selectedGroup && !it.hidden }) selectedGroup = null
-                filter.text = groups.find { it.id == selectedGroup }?.name ?: getString(R.string.server_group_filter)
-                filter.setOnClickListener {
-                    val visibleGroups = groups.filterNot { it.hidden }
-                    val options = listOf(getString(R.string.server_group_filter)) + visibleGroups.map { it.name }
-                    AlertDialog.Builder(this@ServerLibraryActivity).setTitle(R.string.server_groups).setItems(options.toTypedArray()) { _, index ->
-                        selectedGroup = visibleGroups.getOrNull(index - 1)?.id
-                        showBookshelf(paired)
-                    }.show()
-                }
-                val displayed = books.filter { book -> book.groupIds.none { it in hidden } && (selectedGroup == null || selectedGroup in book.groupIds) }
-                if (displayed.isEmpty()) status.setText(R.string.server_empty_bookshelf)
-                for (book in displayed) {
-                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                    val read = Button(this).apply {
-                        text = if (book.author.isBlank()) book.name else "${book.name} · ${book.author}"
-                        isAllCaps = false
-                        textSize = 18f
-                        setOnClickListener {
-                            if (book.shelfId.isBlank()) {
-                                status.setText(R.string.server_unsupported)
-                            } else if (book.bookType and ServerLibraryClient.MEDIA_TYPES != 0) {
-                                status.setText(R.string.server_only_novels)
-                            } else {
-                                val controls = listOf(refresh, disconnect) + (0 until list.childCount).map(list::getChildAt)
-                                runRequest(controls) {
-                                    openBook(paired, book)
-                                }
-                            }
-                        }
-                    }
-                    row.addView(Button(this).apply {
-                        setText(R.string.server_book_actions)
-                        setOnClickListener { actions.bookActions(book) }
-                    })
-                    row.addView(read, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    if (book.shelfId.isNotBlank() && book.bookType and ServerLibraryClient.MEDIA_TYPES == 0) {
-                        row.addView(Button(this).apply {
-                            setText(R.string.server_downloads)
-                            setOnClickListener { offlineActions(paired, book, listOf(refresh, disconnect, read, this)) }
-                        })
-                    }
-                    list.addView(row)
-                }
-                uploadPending(paired, true)
-            }
-        }
-        disconnect.setOnClickListener {
-            store.clear()
-            pairedConnection = null
-            showPairing()
-        }
-        refresh.performClick()
+        val actions = ServerLibraryActions(this, lifecycleScope, client, paired, changed = { showBookshelf(paired) },
+            switchSearch = { home?.search(it) }, read = { book, mark -> requestOpen(paired, book, mark) })
+        val view = ServerHomeView(this, paired, client, cache, actions,
+            openBook = { book -> requestOpen(paired, book) },
+            openDirectory = { book -> requestDirectory(paired, book) },
+            sourceManager = { sourceManager.launch(Intent(this, ServerSourceManagerActivity::class.java)) },
+            offline = { book -> offlineActions(paired, book, emptyList()) },
+            sync = { uploadPending(paired, true) },
+            upload = { localUpload.launch(arrayOf("*/*")) },
+            cancelDownload = { download?.cancel() },
+            unpair = {
+                download?.cancel()
+                store.clear()
+                pairedConnection = null
+                showPairing()
+            })
+        home = view
+        showView(view.root)
+        view.attachPages(restoredTab)
+        restoredTab = null
+        view.refreshShelf()
     }
 
-    private suspend fun openBook(connection: ServerConnection, book: ServerBook, bookmark: ServerBookmark? = null) {
+    private fun showView(view: View) {
+        container.removeAllViews()
+        container.addView(view, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private suspend fun openBook(connection: ServerConnection, book: ServerBook, bookmark: ServerBookmark? = null, chapter: Int? = null) {
+        if (book.shelfId.isBlank()) {
+            if (book.isManga || book.playbackMedium != null || book.bookType and ServerLibraryClient.MEDIA_TYPES != 0) {
+                throw ServerClientException(R.string.server_media_preview_requires_shelf)
+            }
+            val chapters = client.chapters(connection, book, interactive = true)
+            val state = ServerNovelState("", book.sourceId, book.bookUrl, 0, 0, null)
+            launchNovel(ServerNovel(client, connection, book, cache, ServerToc(chapters, state), null, explicitChapter = chapter))
+            return
+        }
+        if (book.playbackMedium != null) {
+            startActivity(Intent(this, ServerPlaybackActivity::class.java).putExtra(ServerMangaActivity.BOOK, GSON.toJson(book))
+                .putExtra(SERVER_OPEN_CHAPTER, chapter ?: -1))
+            return
+        }
+        if (book.isManga) {
+            startActivity(Intent(this, ServerMangaActivity::class.java).putExtra(ServerMangaActivity.BOOK, GSON.toJson(book))
+                .putExtra(SERVER_OPEN_CHAPTER, chapter ?: -1))
+            return
+        }
         if (book.bookType and ServerLibraryClient.MEDIA_TYPES != 0) throw ServerClientException(R.string.server_only_novels)
         val toc = openToc(connection, book)
-        val session = ServerNovel(client, connection, book, cache, toc, cache.pending(connection, book.shelfId), bookmark)
+        launchNovel(ServerNovel(client, connection, book, cache, toc, cache.pending(connection, book.shelfId), bookmark, chapter))
+    }
+
+    private fun launchNovel(session: ServerNovel) {
         ReadBook.remoteNovel = session
         startActivity(Intent(this, ReadBookActivity::class.java).putExtra(EXTRA_REMOTE_NOVEL, true).putExtra("bookUrl", session.book.bookUrl))
+    }
+
+    private fun requestOpen(connection: ServerConnection, book: ServerBook, bookmark: ServerBookmark? = null, chapter: Int? = null) {
+        if (openingBook?.isActive != true) openingBook = runRequest(emptyList()) { openBook(connection, book, bookmark, chapter) }
+    }
+
+    private fun requestDirectory(connection: ServerConnection, book: ServerBook) {
+        if (openingBook?.isActive == true || directoryBook != null) return
+        openingBook = runRequest(emptyList()) {
+            val chapters = try { client.chapters(connection, book, interactive = true, manga = book.isManga, playback = book.playbackMedium != null) }
+            catch (error: IOException) {
+                if (book.shelfId.isBlank() || error is ServerClientException) throw error
+                cache.toc(connection, book)?.chapters ?: throw error
+            }
+            directoryBook = book
+            directory.launch(book.directory(connection, chapters, book.chapterIndex))
+        }
     }
 
     private suspend fun openToc(connection: ServerConnection, book: ServerBook, requireNetwork: Boolean = false): ServerToc {
@@ -238,37 +294,38 @@ class ServerLibraryActivity : ComponentActivity() {
     }
 
     private fun offlineActions(connection: ServerConnection, book: ServerBook, controls: List<View>) {
-        AlertDialog.Builder(this).setTitle(book.name).setItems(arrayOf(
+        val homeView = home ?: return
+        val media = book.isManga || book.playbackMedium != null
+        val options = if (media) arrayOf(getString(R.string.server_clear_media_download)) else arrayOf(
             getString(R.string.server_download_3), getString(R.string.server_download_10), getString(R.string.server_clear_download),
-        )) { _, choice ->
-            if (choice == 2) {
+        )
+        AlertDialog.Builder(this).setTitle(book.name).setItems(options) { _, choice ->
+            if (media || choice == 2) {
                 if (download?.isActive != true) runRequest(controls) {
                     cache.clearDownload(connection, book)
-                    status.setText(R.string.server_download_cleared)
+                    homeView.showMessage(getString(R.string.server_download_cleared))
                 }
                 return@setItems
             }
             if (download?.isActive == true) return@setItems
-            val cancel = Button(this).apply { setText(R.string.server_cancel_download) }
-            screen.addView(cancel, 2)
+            homeView.setDownloading(true)
             controls.forEach { it.isEnabled = false }
-            cancel.setOnClickListener { download?.cancel() }
             download = lifecycleScope.launch {
                 try {
                     val toc = openToc(connection, book, requireNetwork = true)
                     val current = (toc.state.progress?.chapterIndex ?: book.chapterIndex).coerceIn(toc.chapters.indices)
                     val chapters = toc.chapters.drop(current).take(if (choice == 0) 3 else 10)
-                    status.text = getString(R.string.server_download_status, 0, chapters.size)
+                    homeView.showMessage(getString(R.string.server_download_status, 0, chapters.size))
                     ServerNovel.download(client, connection, book, cache, chapters) { count ->
-                        status.text = getString(R.string.server_download_status, count, chapters.size)
+                        homeView.showMessage(getString(R.string.server_download_status, count, chapters.size))
                     }
                 } catch (error: CancellationException) {
-                    status.setText(R.string.server_download_cancelled)
+                    homeView.showMessage(getString(R.string.server_download_cancelled))
                     throw error
                 } catch (error: IOException) {
-                    status.text = error.message ?: getString(R.string.server_request_failed)
+                    homeView.showMessage(error.message ?: getString(R.string.server_request_failed))
                 } finally {
-                    screen.removeView(cancel)
+                    homeView.setDownloading(false)
                     controls.forEach { it.isEnabled = true }
                 }
             }
@@ -310,27 +367,36 @@ class ServerLibraryActivity : ComponentActivity() {
         }
     }
 
-    private fun runRequest(controls: List<View>, action: suspend () -> Unit) {
-        val message = status
+    private fun runRequest(controls: List<View>, action: suspend () -> Unit): Job {
+        val pairingStatus = status
+        val homeView = home
+        fun showMessage(value: String?) {
+            if (homeView != null) homeView.showMessage(value) else pairingStatus.text = value.orEmpty()
+        }
         controls.forEach { it.isEnabled = false }
-        message.setText(R.string.server_working)
-        lifecycleScope.launch {
+        showMessage(getString(R.string.server_working))
+        return lifecycleScope.launch {
             try {
-                message.text = ""
+                showMessage(null)
                 action()
             } catch (error: ServerClientException) {
-                message.setText(error.messageId)
+                showMessage(getString(error.messageId))
             } catch (_: JSONException) {
-                message.setText(R.string.server_invalid_response)
+                showMessage(getString(R.string.server_invalid_response))
             } catch (_: IOException) {
-                message.setText(R.string.server_request_failed)
+                showMessage(getString(R.string.server_request_failed))
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                message.setText(R.string.server_request_failed)
+                showMessage(getString(R.string.server_request_failed))
             } finally {
                 controls.forEach { it.isEnabled = true }
             }
         }
+    }
+
+    private companion object {
+        const val SELECTED_TAB = "server_home_tab"
+        const val DIRECTORY_BOOK = "server_directory_book"
     }
 }

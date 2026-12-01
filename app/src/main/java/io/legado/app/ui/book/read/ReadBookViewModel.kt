@@ -95,7 +95,7 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
                     ReadBook.upMsg("请从服务端书架重新打开这本书")
                     return@execute
                 }
-                ReadBook.inBookshelf = true
+                ReadBook.inBookshelf = remote.inBookshelf
                 ReadBook.chapterChanged = false
                 ReadBook.resetData(remote.book)
                 isInitFinish = true
@@ -457,7 +457,7 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
     fun searchResultPositions(
         textChapter: TextChapter,
         searchResult: SearchResult
-    ): Array<Int> {
+    ): Array<Int>? {
         // calculate search result's pageIndex
         val pages = textChapter.pages
         val content = textChapter.getContent()
@@ -465,7 +465,7 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
 
         var index: Int
         if (searchResult.isRegex) {
-            val regex = Regex(searchContentQuery)
+            val regex = runCatching { Regex(searchContentQuery) }.getOrNull() ?: return null
             val matches = regex.findAll(content)
             val match = matches.elementAtOrNull(searchResult.resultCountWithinChapter)
             queryLength = match?.value?.length ?: 0
@@ -473,11 +473,12 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
         } else {
             var count = 0
             index = content.indexOf(searchContentQuery)
-            while (count != searchResult.resultCountWithinChapter) {
+            while (index >= 0 && count < searchResult.resultCountWithinChapter) {
                 index = content.indexOf(searchContentQuery, index + queryLength)
                 count += 1
             }
         }
+        if (index < 0 || queryLength <= 0 || pages.isEmpty() || pages.any { it.lines.isEmpty() }) return null
         val contentPosition = index
         var pageIndex = 0
         var length = pages[pageIndex].text.length

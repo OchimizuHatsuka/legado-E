@@ -179,7 +179,7 @@ class BookSourceAdapter(
             }
         }
         val loginMenu = popupMenu.menu.findItem(R.id.menu_login)
-        loginMenu.isVisible = source.hasLoginUrl
+        loginMenu.isVisible = source.hasLoginUrl && callBack.usesLocalSourceLogin
         popupMenu.setOnMenuItemClickListener { menuItem ->
             when (menuItem.itemId) {
                 R.id.menu_top -> callBack.toTop(source)
@@ -270,6 +270,12 @@ class BookSourceAdapter(
             }
         }
         notifyItemRangeChanged(0, itemCount, bundleOf(Pair("selected", null)))
+        callBack.upCountView()
+    }
+
+    fun clearSelection() {
+        selected.clear()
+        notifyItemRangeChanged(0, itemCount, bundleOf("selected" to null))
         callBack.upCountView()
     }
 
@@ -364,6 +370,7 @@ class BookSourceAdapter(
         }
 
     interface CallBack {
+        val usesLocalSourceLogin: Boolean get() = true
         val sort: BookSourceSort
         val sortAscending: Boolean
         fun del(bookSource: BookSourcePart)

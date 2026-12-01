@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.AutoCompleteTextView
@@ -29,6 +30,7 @@ import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.BookSource
 import io.legado.app.data.entities.BookSourcePart
 import io.legado.app.data.entities.rule.ExploreKind
+import io.legado.app.data.entities.rule.FlexChildStyle
 import io.legado.app.data.entities.rule.ExploreKind.Type
 import io.legado.app.databinding.ItemFilletTextBinding
 import io.legado.app.databinding.ItemFindBookBinding
@@ -40,6 +42,8 @@ import io.legado.app.help.source.exploreKinds
 import io.legado.app.lib.theme.accentColor
 import io.legado.app.ui.login.SourceLoginActivity
 import io.legado.app.ui.login.SourceLoginJsExtensions
+import io.legado.app.ui.main.RemoteCategory
+import io.legado.app.ui.main.RemoteExplore
 import io.legado.app.ui.widget.dialog.TextDialog
 import io.legado.app.ui.widget.text.AccentTextView
 import io.legado.app.utils.InfoMap
@@ -52,6 +56,7 @@ import io.legado.app.utils.showDialogFragment
 import io.legado.app.utils.startActivity
 import io.legado.app.utils.visible
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -77,6 +82,7 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
     private var lastClickTime: Long = 0
     private val sourceKinds = ConcurrentHashMap<String, List<ExploreKind>>()
     private var saveInfoMapJob: Job? = null
+    private var remoteJob: Job? = null
 
     override fun getViewBinding(parent: ViewGroup): ItemFindBookBinding {
         return ItemFindBookBinding.inflate(inflater, parent, false)
@@ -96,6 +102,18 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
             }
             if (payloads.isEmpty()) {
                 tvName.text = item.bookSourceName
+            }
+            callBack.remoteExplore?.let { remote ->
+                if (exIndex == holder.layoutPosition) {
+                    ivStatus.setImageResource(R.drawable.ic_arrow_down)
+                    loadRemote(remote, binding, holder, item.bookSourceUrl)
+                } else {
+                    ivStatus.setImageResource(R.drawable.ic_arrow_right)
+                    rotateLoading.gone()
+                    flexbox.removeAllViews()
+                    flexbox.gone()
+                }
+                return
             }
             if (exIndex == holder.layoutPosition) {
                 ivStatus.setImageResource(R.drawable.ic_arrow_down)
@@ -124,6 +142,88 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
                 flexbox.gone()
             }
         }
+    }
+
+    private fun loadRemote(remote: RemoteExplore, binding: ItemFindBookBinding, holder: ItemViewHolder, source: String,
+                           action: RemoteCategory? = null, value: String = "") {
+        remoteJob?.cancel()
+        binding.flexbox.removeAllViews()
+        binding.flexbox.gone()
+        binding.rotateLoading.loadingColor = context.accentColor
+        binding.rotateLoading.visible()
+        remoteJob = callBack.scope.launch {
+            fun isCurrent() = holder.bindingAdapterPosition == exIndex && getItem(exIndex)?.bookSourceUrl == source
+            try {
+                if (action != null) remote.action(source, action, value)
+                val categories = remote.categories(source)
+                if (isCurrent()) {
+                    binding.flexbox.visible()
+                    if (categories.isEmpty()) remoteChip(binding, context.getString(R.string.empty), action = null)
+                    categories.forEach { category ->
+                        renderRemote(remote, binding, holder, source, category)
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (isCurrent()) {
+                    binding.flexbox.visible()
+                    remoteChip(binding, context.getString(R.string.retry)) { loadRemote(remote, binding, holder, source) }
+                    android.widget.Toast.makeText(context, e.message ?: context.getString(R.string.error), android.widget.Toast.LENGTH_LONG).show()
+                }
+            } finally { if (isCurrent()) binding.rotateLoading.gone() }
+        }
+    }
+
+    private fun renderRemote(remote: RemoteExplore, binding: ItemFindBookBinding, holder: ItemViewHolder,
+                             source: String, category: RemoteCategory) {
+        val title = category.displayLabel ?: category.title
+        val container = binding.flexbox
+        fun update(value: String = "") = loadRemote(remote, binding, holder, source, category, value)
+        when {
+            category.action != null && category.type == "text" -> {
+                val field = ItemFilletCompleteTextBinding.inflate(inflater, container, false).root
+                field.hint = title
+                field.setSingleLine()
+                field.setText(category.selected.orEmpty())
+                field.imeOptions = EditorInfo.IME_ACTION_DONE
+                field.setOnEditorActionListener { _, actionId, _ ->
+                    if (actionId != EditorInfo.IME_ACTION_DONE) false else {
+                        update(field.text.toString()); true
+                    }
+                }
+                category.style?.apply(field)
+                container.addView(field)
+            }
+            category.action != null && category.options.isNotEmpty() -> {
+                val selector = ItemFilletSelectorSingleBinding.inflate(inflater, container, false)
+                selector.spName.text = title
+                selector.spType.contentDescription = title
+                selector.spType.adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, category.options)
+                val initial = category.options.indexOf(category.selected).coerceAtLeast(0)
+                selector.spType.setSelection(initial, false)
+                selector.spType.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                    override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+                    override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                        if (position != initial) update(category.options[position])
+                    }
+                }
+                category.style?.apply(selector.root)
+                container.addView(selector.root)
+            }
+            category.action != null && category.type == "button" -> remoteChip(binding, title, category.style) { update() }
+            category.url != null && !category.url.trimStart().startsWith("{{") -> remoteChip(binding, title, category.style) { remote.open(source, category) }
+            category.type == "text" || category.children.isNotEmpty() -> remoteChip(binding, title, category.style, null)
+        }
+        category.children.forEach { renderRemote(remote, binding, holder, source, it) }
+    }
+
+    private fun remoteChip(binding: ItemFindBookBinding, label: String, style: FlexChildStyle? = null,
+                           action: (() -> Unit)?) {
+        val chip = ItemFilletTextBinding.inflate(inflater, binding.flexbox, false).root
+        chip.text = label
+        style?.apply(chip)
+        if (action != null) chip.setOnClickListener { action() }
+        binding.flexbox.addView(chip)
     }
 
     @SuppressLint("SetTextI18n", "ClickableViewAccessibility")
@@ -603,6 +703,7 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
     }
 
     fun compressExplore(): Boolean {
+        remoteJob?.cancel()
         return if (exIndex < 0) {
             false
         } else {
@@ -614,6 +715,7 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
     }
 
     fun onPause() {
+        if (callBack.remoteExplore != null) return
         sourceKinds.clear()
         saveInfoMapJob?.cancel()
         saveInfoMapJob = callBack.scope.launch {
@@ -641,6 +743,20 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
         val source = getItem(position) ?: return true
         val popupMenu = PopupMenu(context, binding.llTitle)
         popupMenu.inflate(R.menu.explore_item)
+        callBack.remoteExplore?.let { remote ->
+            val allowed = setOf(R.id.menu_search, R.id.menu_refresh)
+            for (index in 0 until popupMenu.menu.size()) {
+                val item = popupMenu.menu.getItem(index)
+                item.isVisible = item.itemId in allowed
+            }
+            popupMenu.setOnMenuItemClickListener {
+                if (it.itemId == R.id.menu_search) remote.search(source.bookSourceUrl)
+                else if (it.itemId == R.id.menu_refresh) notifyItemChanged(position)
+                true
+            }
+            popupMenu.show()
+            return true
+        }
         popupMenu.menu.findItem(R.id.menu_login).isVisible = source.hasLoginUrl
         popupMenu.setOnMenuItemClickListener {
             when (it.itemId) {
@@ -663,6 +779,7 @@ class ExploreAdapter(context: Context, val callBack: CallBack) :
     }
 
     interface CallBack {
+        val remoteExplore: RemoteExplore? get() = null
         val scope: CoroutineScope
         fun scrollTo(pos: Int)
         fun openExplore(sourceUrl: String, title: String, exploreUrl: String?)

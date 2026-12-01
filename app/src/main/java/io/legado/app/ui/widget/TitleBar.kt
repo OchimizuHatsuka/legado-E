@@ -60,6 +60,7 @@ class TitleBar @JvmOverloads constructor(
     private val fitStatusBar: Boolean
     private val fitNavigationBar: Boolean
     private val attachToActivity: Boolean
+    var useActivityActionBar: Boolean = true
     private val opaque: Boolean
 
     init {
@@ -269,7 +270,7 @@ class TitleBar @JvmOverloads constructor(
     }
 
     private fun attachToActivity() {
-        if (attachToActivity) {
+        if (attachToActivity && useActivityActionBar) {
             activity?.let {
                 it.setSupportActionBar(toolbar)
                 it.supportActionBar?.setDisplayHomeAsUpEnabled(displayHomeAsUp)

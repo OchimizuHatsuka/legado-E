@@ -7,6 +7,15 @@
         tools:replace="android:allowBackup,android:label">
         <activity android:name=".ui.welcome.WelcomeActivity" android:enabled="false" />
         <activity android:name=".ui.server.ServerReadingInteractionActivity" android:exported="false" />
+        <activity android:name=".ui.server.ServerSourceManagerActivity" android:exported="false" />
+        <activity android:name=".ui.server.ServerSourceWebActivity" android:exported="false" />
+        <activity android:name=".ui.server.ServerMangaActivity" android:exported="false" />
+        <activity android:name=".ui.server.ServerPlaybackActivity" android:exported="false" />
+        <service android:name=".ui.server.ServerPlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
         <activity android:name=".ui.server.ServerLibraryActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

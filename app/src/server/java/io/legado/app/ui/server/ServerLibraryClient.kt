@@ -45,7 +45,22 @@ internal class ServerConnection(
     val groupIds: List<Long> = emptyList(),
     val groupNames: List<String> = emptyList(),
     val variable: String? = null,
-)
+    val bookKind: String? = null,
+    val coverUrl: String? = null,
+    val totalChapters: Int = 0,
+    val lastReadAt: Long = 0,
+) {
+    val isManga: Boolean
+        get() = bookType and ServerLibraryClient.IMAGE_TYPE != 0 || bookType and (4 or 32) == 0 && bookKind == "comic"
+    val playbackMedium: String?
+        get() = when {
+            isManga -> null
+            bookType and 32 != 0 -> "audio"
+            bookType and 4 != 0 -> "video"
+            bookKind == "audio" -> "audio"
+            else -> null
+        }
+}
 
 @Keep internal data class ServerChapter(val url: String, val title: String)
 
@@ -81,12 +96,15 @@ internal class ServerLibraryClient {
         }
     }
 
-    fun search(connection: ServerConnection, keyword: String, sourceIds: List<String> = emptyList()) = callbackFlow<ServerSearchEvent> {
+    fun search(connection: ServerConnection, keyword: String, sourceIds: List<String> = emptyList(), groups: List<String> = emptyList()) = callbackFlow<ServerSearchEvent> {
         val url = connection.url.toHttpUrlOrNull()!!
         val socket = http.newWebSocket(Request.Builder().url(endpoint(url, "api/search/stream"))
             .header("Authorization", "Bearer ${connection.token}").build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(JSONObject().put("keyword", keyword).put("sourceIds", JSONArray(sourceIds)).toString())
+                val payload = JSONObject().put("keyword", keyword)
+                if (sourceIds.isNotEmpty()) payload.put("sourceIds", JSONArray(sourceIds))
+                if (groups.isNotEmpty()) payload.put("groups", JSONArray(groups))
+                webSocket.send(payload.toString())
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
                 try {
@@ -105,8 +123,14 @@ internal class ServerLibraryClient {
         awaitClose { socket.cancel() }
     }
 
-    suspend fun discoverySources(connection: ServerConnection): List<Pair<String, String>> = libraryRequest(connection, "api/explore/sources")
-        .let(::JSONArray).mapObjects { it.getString("id") to it.getString("name") }
+    suspend fun discoverySources(connection: ServerConnection): List<ServerDiscoverySource> = libraryRequest(connection, "api/explore/sources")
+        .let(::JSONArray).mapObjects { ServerDiscoverySource(it.getString("id"), it.getString("name"), it.textOrNull("group")) }
+
+    suspend fun searchSources(connection: ServerConnection): List<io.legado.app.data.entities.BookSourcePart> =
+        JSONObject(libraryRequest(connection, "api/sources/picker")).getJSONArray("items").mapObjects { source ->
+            io.legado.app.data.entities.BookSourcePart(bookSourceUrl = source.getString("id"),
+                bookSourceName = source.getString("name"), bookSourceGroup = source.textOrNull("group"))
+        }
 
     suspend fun discovery(connection: ServerConnection, source: String): List<ServerCategory> {
         val data = JSONObject(libraryRequest(connection, "api/explore/categories", query = mapOf("sourceId" to source)))
@@ -123,8 +147,9 @@ internal class ServerLibraryClient {
         JSONArray(libraryRequest(connection, "api/explore/books", query = mapOf("sourceId" to source, "url" to category, "page" to page.toString())))
             .mapObjects(::parseResult)
 
-    suspend fun details(connection: ServerConnection, result: ServerSearchResult): JSONObject = withContext(Dispatchers.IO) {
-        JSONObject(readWithInteraction(connection, "api/books/details", JSONObject().put("sourceId", result.sourceId).put("bookUrl", result.bookUrl), true))
+    suspend fun details(connection: ServerConnection, result: ServerSearchResult, shelfId: String? = null): JSONObject = withContext(Dispatchers.IO) {
+        val payload = JSONObject().put("sourceId", result.sourceId).put("bookUrl", result.bookUrl).put("shelfId", shelfId)
+        JSONObject(readWithInteraction(connection, "api/books/details", payload, true))
     }
 
     suspend fun addBook(connection: ServerConnection, result: ServerSearchResult, details: JSONObject): ServerBook =
@@ -185,8 +210,10 @@ internal class ServerLibraryClient {
             .put("anchor", JSONObject(GSON.toJson(anchor))).put("bookText", anchor.quote).put("content", note))
     }
 
-    suspend fun editBookmark(connection: ServerConnection, bookmark: ServerBookmark, note: String) {
-        libraryRequest(connection, "api/bookmarks/${bookmark.id}", JSONObject().put("content", note), "PUT")
+    suspend fun editBookmark(connection: ServerConnection, bookmark: ServerBookmark, note: String, text: String? = null) {
+        val payload = JSONObject().put("content", note)
+        text?.let { payload.put("bookText", it) }
+        libraryRequest(connection, "api/bookmarks/${bookmark.id}", payload, "PUT")
     }
     suspend fun deleteBookmark(connection: ServerConnection, bookmark: ServerBookmark) {
         libraryRequest(connection, "api/bookmarks/${bookmark.id}", method = "DELETE")
@@ -201,26 +228,42 @@ internal class ServerLibraryClient {
     }
 
     private fun parseResult(item: JSONObject) = ServerSearchResult(item.getString("sourceId"), item.getString("bookUrl"),
-        item.getString("name"), item.textOrNull("author"), item.textOrNull("coverUrl"))
+        item.getString("name"), item.textOrNull("author"), item.textOrNull("coverUrl"), item.textOrNull("intro"), item.textOrNull("latestChapterTitle"))
 
     private fun parseCategory(item: JSONObject): ServerCategory = ServerCategory(item.getString("title"), item.textOrNull("url"),
         item.textOrNull("action"), item.textOrNull("default"), item.optJSONArray("chars")?.mapStrings().orEmpty(),
-        item.optJSONArray("subCategories")?.mapObjects(::parseCategory).orEmpty(), item.optString("type"))
+        item.optJSONArray("subCategories")?.mapObjects(::parseCategory).orEmpty(), item.optString("type"), item.textOrNull("displayLabel"),
+        item.optJSONObject("style")?.let { style ->
+            io.legado.app.data.entities.rule.FlexChildStyle(
+                style.optDouble("layout_flexGrow", 0.0).toFloat(), style.optDouble("layout_flexShrink", 1.0).toFloat(),
+                style.optString("layout_alignSelf", "auto"), style.optDouble("layout_flexBasisPercent", -1.0).toFloat(),
+                style.optBoolean("layout_wrapBefore"), style.optString("layout_justifySelf", "auto"),
+            )
+        })
 
     private fun parseShelfBook(item: JSONObject) = ServerBook(
         item.getString("name"), item.textOrNull("author").orEmpty(), item.optString("shelfId"), item.getString("sourceId"),
         item.getString("bookUrl"), item.optInt("chapterIndex"), item.optInt("bookType", 8), item.optLong("sourceVersion"),
         item.optBoolean("completed"), item.optJSONArray("groupIds")?.let { ids -> List(ids.length()) { ids.getLong(it) } }.orEmpty(),
-        item.optJSONArray("groupNames")?.mapStrings().orEmpty(), item.textOrNull("variable"),
+        item.optJSONArray("groupNames")?.mapStrings().orEmpty(), item.textOrNull("variable"), item.textOrNull("bookKind"),
+        item.textOrNull("coverUrl"), item.optInt("totalChapters"), item.optLong("lastReadAt"),
     )
 
     private fun JSONObject.textOrNull(key: String): String? = optString(key).takeUnless { it.isBlank() || it == "null" }
     private fun JSONArray.mapStrings() = List(length()) { getString(it) }
     private fun <T> JSONArray.mapObjects(transform: (JSONObject) -> T) = List(length()) { transform(getJSONObject(it)) }
 
-    suspend fun chapters(connection: ServerConnection, book: ServerBook, interactive: Boolean): List<ServerChapter> = withContext(Dispatchers.IO) {
-        val result = JSONObject(readWithInteraction(connection, "api/books/chapters", book.identity(), interactive))
-        if (result.optInt("bookType", 8) and MEDIA_TYPES != 0) throw ServerClientException(R.string.server_only_novels)
+    suspend fun chapters(connection: ServerConnection, book: ServerBook, interactive: Boolean, manga: Boolean = false, playback: Boolean = false): List<ServerChapter> = withContext(Dispatchers.IO) {
+        val payload = book.identity()
+        if (book.shelfId.isBlank()) {
+            payload.remove("shelfId")
+            payload.put("preview", true)
+        }
+        val result = JSONObject(readWithInteraction(connection, "api/books/chapters", payload, interactive))
+        val type = result.optInt("bookType", 8)
+        if (manga) {
+            if (!book.isManga && (type and IMAGE_TYPE) == 0) throw ServerClientException(R.string.server_manga_invalid)
+        } else if (!playback && type and MEDIA_TYPES != 0) throw ServerClientException(R.string.server_only_novels)
         val chapters = result.getJSONArray("chapters")
         if (chapters.length() == 0) throw ServerClientException(R.string.server_empty_toc)
         List(chapters.length()) { index ->
@@ -229,23 +272,113 @@ internal class ServerLibraryClient {
         }
     }
 
+    suspend fun mangaManifest(connection: ServerConnection, book: ServerBook, chapter: ServerChapter): ServerMangaManifest {
+        val payload = book.identity().put("chapterUrl", chapter.url)
+        val manifest = JSONObject(libraryRequest(connection, "api/books/images/manifest", payload))
+        val images = manifest.getJSONArray("images").mapObjects { image ->
+            ServerMangaImage(image.getString("key"), image.getInt("index"), image.optInt("width"), image.optInt("height"))
+        }.sortedBy { it.index }
+        if (images.isEmpty()) throw ServerClientException(R.string.server_manga_empty)
+        return ServerMangaManifest(manifest.getString("revision"), images)
+    }
+
+    suspend fun mangaImage(connection: ServerConnection, key: String): ByteArray = withContext(Dispatchers.IO) {
+        if (!MANGA_IMAGE_KEY.matches(key)) throw ServerClientException(R.string.server_invalid_response)
+        execute(connection.url.toHttpUrlOrNull()!!, "api/images/$key", token = connection.token).use { response ->
+            if (!response.isSuccessful) throw requestFailure(response.code, "api/images", connection.token)
+            limitedImage(response) ?: throw ServerClientException(R.string.server_invalid_response)
+        }
+    }
+
     suspend fun content(connection: ServerConnection, book: ServerBook, chapterUrl: String, interactive: Boolean): ServerBody = withContext(Dispatchers.IO) {
-        val result = JSONObject(readWithInteraction(connection, "api/books/content", book.identity().put("chapterUrl", chapterUrl), interactive))
+        val payload = book.identity().put("chapterUrl", chapterUrl)
+        if (book.shelfId.isBlank()) {
+            payload.remove("shelfId")
+            payload.put("preview", true)
+        }
+        val result = JSONObject(readWithInteraction(connection, "api/books/content", payload, interactive))
         if (result.optString("contentType", "text") != "text") throw ServerClientException(R.string.server_only_novels)
         if ((result.optJSONArray("hostActions")?.length() ?: 0) > 0) throw ServerClientException(R.string.server_source_action_required)
         val text = result.getString("content").takeIf { it.isNotBlank() } ?: throw ServerClientException(R.string.server_invalid_response)
         ServerBody(text, result.getString("contentRevision"))
     }
 
-    suspend fun progress(connection: ServerConnection, book: ServerBook): ServerNovelState = withContext(Dispatchers.IO) {
-        val json = request(connection.url.toHttpUrlOrNull()!!, "api/bookshelf/${book.shelfId}/novel-progress", token = connection.token)
+    suspend fun progress(connection: ServerConnection, book: ServerBook, manga: Boolean = false, medium: String = if (manga) "manga" else "novel"): ServerNovelState = withContext(Dispatchers.IO) {
+        val json = request(connection.url.toHttpUrlOrNull()!!, "api/bookshelf/${book.shelfId}/$medium-progress", token = connection.token)
         GSON.fromJson(json, ServerNovelState::class.java)
     }
 
     suspend fun saveProgress(connection: ServerConnection, shelfId: String, position: NovelWrite): NovelReply = withContext(Dispatchers.IO) {
-        execute(connection.url.toHttpUrlOrNull()!!, "api/bookshelf/$shelfId/novel-progress", JSONObject(GSON.toJson(position)), connection.token, method = "PUT").use {
+        val medium = position.medium ?: if (position.manga != null) "manga" else "novel"
+        val payload = JSONObject(GSON.toJson(position)).apply { remove("medium") }
+        execute(connection.url.toHttpUrlOrNull()!!, "api/bookshelf/$shelfId/$medium-progress", payload, connection.token, method = "PUT").use {
             if (!it.isSuccessful && it.code != 409) throw ServerClientException(R.string.server_request_failed, it.code)
             GSON.fromJson(it.body.string(), NovelReply::class.java)
+        }
+    }
+
+    suspend fun playbackItems(connection: ServerConnection, book: ServerBook, chapter: ServerChapter, index: Int): List<androidx.media3.common.MediaItem> {
+        val payload = book.identity().put("chapterUrl", chapter.url).put("chapterIndex", index)
+        val video = book.playbackMedium == "video"
+        if (video) payload.remove("chapterIndex")
+        val manifest = withContext(Dispatchers.IO) {
+            JSONObject(readWithInteraction(connection, if (video) "api/books/video" else "api/books/audio", payload, true))
+        }
+        val base = connection.url.toHttpUrlOrNull()!!
+        fun item(key: String, path: String, mime: String? = null): androidx.media3.common.MediaItem {
+            if (!MANGA_IMAGE_KEY.matches(key) || !path.startsWith("/api/")) throw ServerClientException(R.string.server_invalid_response)
+            val resolved = base.resolve(path) ?: throw ServerClientException(R.string.server_invalid_response)
+            val url = resolved.newBuilder().encodedPath(base.encodedPath.trimEnd('/') + resolved.encodedPath).build().toString()
+            return androidx.media3.common.MediaItem.Builder().setMediaId(key).setUri(url).setMimeType(mime)
+                .setMediaMetadata(androidx.media3.common.MediaMetadata.Builder().setTitle(chapter.title).setAlbumTitle(book.name).build()).build()
+        }
+        return if (video) listOf(item(manifest.getString("key"), manifest.getString("path"), manifest.textOrNull("mimeType")))
+        else manifest.getJSONArray("tracks").mapObjects { track -> track }.sortedBy { it.optInt("segmentIndex") }.map {
+            val key = it.getString("key")
+            item(key, "/api/audio/$key")
+        }
+    }
+
+    suspend fun downloadTrack(connection: ServerConnection, item: androidx.media3.common.MediaItem, save: (java.io.InputStream) -> Long): Long = withContext(Dispatchers.IO) {
+        val base = connection.url.toHttpUrlOrNull()!!
+        val url = item.localConfiguration?.uri?.toString()?.toHttpUrlOrNull() ?: throw ServerClientException(R.string.server_invalid_response)
+        val relative = url.encodedPath.removePrefix(base.encodedPath.trimEnd('/'))
+        if (url.scheme != base.scheme || url.host != base.host || url.port != base.port ||
+            !(relative.startsWith("/api/audio/") || relative.startsWith("/api/media/device/"))) {
+            throw ServerClientException(R.string.server_invalid_response)
+        }
+        http.newCall(Request.Builder().url(url).header("Authorization", "Bearer ${connection.token}").build()).execute().use { response ->
+            if (!response.isSuccessful) throw requestFailure(response.code, relative, connection.token)
+            val type = response.body.contentType()?.toString().orEmpty().lowercase()
+            if (!(type.startsWith("audio/") || type.startsWith("video/") || type == "application/octet-stream")) {
+                throw ServerClientException(R.string.server_playback_offline_format)
+            }
+            response.body.byteStream().use(save)
+        }
+    }
+
+    suspend fun uploadLocalBook(connection: ServerConnection, resolver: android.content.ContentResolver, uri: android.net.Uri, name: String) = withContext(Dispatchers.IO) {
+        val maximum = 20 * 1024 * 1024
+        val bytes = resolver.openInputStream(uri)?.use { input ->
+            val output = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                if (output.size() + count > maximum) throw ServerClientException(R.string.server_local_size)
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        } ?: throw ServerClientException(R.string.server_invalid_response)
+        val body = okhttp3.MultipartBody.Builder().setType(okhttp3.MultipartBody.FORM)
+            .addFormDataPart("file", name, bytes.toRequestBody("application/octet-stream".toMediaType())).build()
+        val path = "api/bookshelf/import-local"
+        val request = Request.Builder().url(endpoint(connection.url.toHttpUrlOrNull()!!, path))
+            .header("Authorization", "Bearer ${connection.token}").post(body).build()
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) throw requestFailure(response.code, path, connection.token)
+            val summary = JSONObject(response.body.string())
+            if (summary.optInt("imported") != 1) throw IOException(summary.optJSONArray("results")?.optJSONObject(0)?.optString("error"))
         }
     }
 
@@ -253,11 +386,14 @@ internal class ServerLibraryClient {
         val query = mapOf("shelfId" to book.shelfId, "sourceId" to book.sourceId, "bookUrl" to book.bookUrl,
             "chapterUrl" to chapterUrl, "url" to src)
         execute(connection.url.toHttpUrlOrNull()!!, "api/books/images/illustration", token = connection.token, query = query).use { response ->
-            if (!response.isSuccessful || !response.header("Content-Type").orEmpty().startsWith("image/")) return@withContext null
-            val source = response.body.source()
-            if (source.request(MAX_IMAGE_BYTES + 1)) return@withContext null
-            source.readByteArray()
+            if (response.isSuccessful) limitedImage(response) else null
         }
+    }
+
+    private fun limitedImage(response: Response): ByteArray? {
+        if (!response.header("Content-Type").orEmpty().startsWith("image/")) return null
+        val source = response.body.source()
+        return if (source.request(MAX_IMAGE_BYTES + 1)) null else source.readByteArray()
     }
 
     private fun ServerBook.identity(): JSONObject = JSONObject().put("shelfId", shelfId).put("sourceId", sourceId).put("bookUrl", bookUrl)
@@ -347,8 +483,10 @@ internal class ServerLibraryClient {
         private val PAIRING_CODE = Regex("[A-Za-z0-9_-]{22}")
         private val READING_TICKET = Regex("[0-9a-f-]{36}")
         private val READING_PAGE = Regex("/api/sources/[^/]+/browser/page")
+        private val MANGA_IMAGE_KEY = Regex("[0-9a-f]{64}")
         private val JSON = "application/json; charset=utf-8".toMediaType()
         internal const val MEDIA_TYPES = 4 or 32 or 64 or 128
+        internal const val IMAGE_TYPE = 64
         private const val MAX_IMAGE_BYTES = 5L * 1024 * 1024
     }
 }

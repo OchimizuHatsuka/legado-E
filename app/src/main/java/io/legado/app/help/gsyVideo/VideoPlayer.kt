@@ -32,6 +32,8 @@ import java.io.File
 import java.io.FileInputStream
 
 class VideoPlayer: StandardGSYVideoPlayer {
+    var usesRemoteProgress = false
+    private var remoteVideoManager: ExoVideoManager? = null
     constructor(context: Context?, fullFlag: Boolean?) : super(context, fullFlag) //必须的,全屏时依靠这个构建知道获取全屏布局
     constructor(context: Context?) : super(context)
     constructor(context: Context?, attrs: AttributeSet?) : super(context, attrs)
@@ -184,7 +186,7 @@ class VideoPlayer: StandardGSYVideoPlayer {
 
     override fun onAutoCompletion() { //播放完成
         super.onAutoCompletion()
-        VideoPlay.upDurIndex(1, this)
+        if (!usesRemoteProgress) VideoPlay.upDurIndex(1, this)
     }
 
     override fun onCompletion() {
@@ -264,6 +266,10 @@ class VideoPlayer: StandardGSYVideoPlayer {
     }
 
     private fun initDanmaku() {
+        if (usesRemoteProgress) {
+            findViewById<View>(R.id.toggle_danmaku)?.visibility = GONE
+            return
+        }
         val danmakuFile = VideoPlay.danmakuFile
         val danmakuStr = VideoPlay.danmakuStr
         if (danmakuFile == null && danmakuStr.isNullOrBlank()) {
@@ -444,6 +450,7 @@ class VideoPlayer: StandardGSYVideoPlayer {
 
     override fun onError(what: Int, extra: Int) {
         super.onError(what, extra)
+        if (usesRemoteProgress) return
         VideoPlay.saveRead()
         mSeekOnStart = VideoPlay.durChapterPos.toLong()
     }
@@ -461,6 +468,8 @@ class VideoPlayer: StandardGSYVideoPlayer {
         val gsyBaseVideoPlayer = super.startWindowFullscreen(context, actionBar, statusBar)
         if (gsyBaseVideoPlayer != null) {
             val gsyVideoPlayer = gsyBaseVideoPlayer as VideoPlayer
+            gsyVideoPlayer.usesRemoteProgress = usesRemoteProgress
+            gsyVideoPlayer.remoteVideoManager = remoteVideoManager
             //对弹幕设置偏移记录
 //            gsyVideoPlayer.mDanmakuView = this.mDanmakuView
             gsyVideoPlayer.mDanmakuStartSeekPosition = this.getCurrentPositionWhenPlaying()
@@ -496,13 +505,22 @@ class VideoPlayer: StandardGSYVideoPlayer {
 
     /**********以下重载GSYVideoPlayer的GSYVideoViewBridge相关实现***********/
     override fun getGSYVideoManager(): ExoVideoManager {
-        return VideoPlay.videoManager.apply { initContext(context.applicationContext) }
+        val manager = if (usesRemoteProgress) {
+            remoteVideoManager ?: ExoVideoManager().also { remoteVideoManager = it }
+        } else VideoPlay.videoManager
+        return manager.apply { initContext(context.applicationContext) }
     }
     public override fun backFromFull(context: Context?): Boolean {
+        if (usesRemoteProgress) {
+            if (getFullWindowPlayer() == null) return false
+            CommonUtil.hideNavKey(context)
+            gsyVideoManager.lastListener()?.onBackFullscreen()
+            return true
+        }
         return VideoPlay.backFromWindowFull(context)
     }
     override fun releaseVideos() {
-        VideoPlay.releaseAllVideos()
+        if (usesRemoteProgress) remoteVideoManager?.releaseMediaPlayer() else VideoPlay.releaseAllVideos()
     }
 
     override fun getFullId(): Int {

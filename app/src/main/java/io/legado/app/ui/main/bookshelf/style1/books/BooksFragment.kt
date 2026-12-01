@@ -28,6 +28,7 @@ import io.legado.app.lib.theme.accentColor
 import io.legado.app.lib.theme.primaryColor
 import io.legado.app.ui.book.info.BookInfoActivity
 import io.legado.app.ui.main.MainViewModel
+import io.legado.app.ui.main.RemoteLibraryHost
 import io.legado.app.utils.cnCompare
 import io.legado.app.utils.flowWithLifecycleAndDatabaseChangeFirst
 import io.legado.app.utils.observeEvent
@@ -63,6 +64,7 @@ class BooksFragment() : BaseFragment(R.layout.fragment_books),
     }
 
     private val binding by viewBinding(FragmentBooksBinding::bind)
+    private val remoteHost get() = activity as? RemoteLibraryHost
     private val activityViewModel by activityViewModels<MainViewModel>()
     private val bookshelfLayout by lazy { AppConfig.bookshelfLayout }
     private val booksAdapter: BaseBooksAdapter<*> by lazy {
@@ -111,14 +113,15 @@ class BooksFragment() : BaseFragment(R.layout.fragment_books),
         binding.refreshLayout.setColorSchemeColors(accentColor)
         binding.refreshLayout.setOnRefreshListener {
             binding.refreshLayout.isRefreshing = false
-            activityViewModel.upToc(booksAdapter.getItems(), onlyUpdateRead)
+            if (remoteHost != null) remoteHost?.remoteShelf?.refreshShelf()
+            else activityViewModel.upToc(booksAdapter.getItems(), onlyUpdateRead)
         }
         if (bookshelfLayout >= 2) {
             binding.rvBookshelf.layoutManager = GridLayoutManager(context, bookshelfLayout)
-            binding.rvBookshelf.setRecycledViewPool(activityViewModel.booksGridRecycledViewPool)
+            if (remoteHost == null) binding.rvBookshelf.setRecycledViewPool(activityViewModel.booksGridRecycledViewPool)
         } else {
             binding.rvBookshelf.layoutManager = LinearLayoutManager(context)
-            binding.rvBookshelf.setRecycledViewPool(activityViewModel.booksListRecycledViewPool)
+            if (remoteHost == null) binding.rvBookshelf.setRecycledViewPool(activityViewModel.booksListRecycledViewPool)
         }
         booksAdapter.stateRestorationPolicy = StateRestorationPolicy.PREVENT_WHEN_EMPTY
         binding.rvBookshelf.adapter = booksAdapter
@@ -215,6 +218,28 @@ class BooksFragment() : BaseFragment(R.layout.fragment_books),
      */
     private fun upRecyclerData() {
         booksFlowJob?.cancel()
+        if (remoteHost != null) {
+            val remote = remoteHost?.remoteShelf ?: return
+            booksFlowJob = viewLifecycleOwner.lifecycleScope.launch {
+                remote.shelfState.collect { state ->
+                    val group = state.groups.firstOrNull { it.groupId == groupId }
+                    val books = state.books.filter { groupId == BookGroup.IdAll || groupId in state.memberships[it.bookUrl].orEmpty() }
+                    val list = when (group?.getRealBookSort() ?: AppConfig.bookshelfSort) {
+                        2 -> books.sortedWith { first, second -> first.name.cnCompare(second.name) }
+                        5 -> books.sortedWith { first, second -> first.author.cnCompare(second.author) }
+                        else -> books
+                    }
+                    itemCount = list.size
+                    if (bookshelfLayout >= 2) totalRows = (itemCount + bookshelfLayout - 1) / bookshelfLayout
+                    binding.tvEmptyMsg.text = state.message ?: getString(R.string.bookshelf_empty)
+                    binding.tvEmptyMsg.isGone = state.message == null && (state.loading || itemCount > 0)
+                    binding.refreshLayout.isRefreshing = state.loading
+                    binding.refreshLayout.isEnabled = true
+                    booksAdapter.setItems(list)
+                }
+            }
+            return
+        }
         booksFlowJob = viewLifecycleOwner.lifecycleScope.launch {
             appDb.bookDao.flowByGroup(groupId).map { list ->
                 //排序
@@ -298,10 +323,14 @@ class BooksFragment() : BaseFragment(R.layout.fragment_books),
     }
 
     override fun open(book: Book) {
-        startActivityForBook(book)
+        if (remoteHost != null) remoteHost?.remoteShelf?.read(book) else startActivityForBook(book)
     }
 
     override fun openBookInfo(book: Book) {
+        if (remoteHost != null) {
+            remoteHost?.remoteShelf?.manage(book)
+            return
+        }
         startActivity<BookInfoActivity> {
             putExtra("name", book.name)
             putExtra("author", book.author)
@@ -309,12 +338,13 @@ class BooksFragment() : BaseFragment(R.layout.fragment_books),
     }
 
     override fun isUpdate(bookUrl: String): Boolean {
-        return activityViewModel.isUpdate(bookUrl)
+        return remoteHost == null && activityViewModel.isUpdate(bookUrl)
     }
 
     @SuppressLint("NotifyDataSetChanged")
     override fun observeLiveBus() {
         super.observeLiveBus()
+        if (remoteHost != null) return
         observeEvent<String>(EventBus.UP_BOOKSHELF) {
             booksAdapter.notification(it)
         }

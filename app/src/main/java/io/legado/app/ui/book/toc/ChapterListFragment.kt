@@ -42,6 +42,7 @@ class ChapterListFragment : VMBaseFragment<TocViewModel>(R.layout.fragment_chapt
     private val mLayoutManager by lazy { UpLinearLayoutManager(requireContext()) }
     private val adapter by lazy { ChapterListAdapter(requireContext(), this) }
     private var durChapterIndex = 0
+    private var chapterQuery: kotlinx.coroutines.Job? = null
 
     override fun onFragmentCreated(view: View, savedInstanceState: Bundle?) = binding.run {
         viewModel.chapterListCallBack = this@ChapterListFragment
@@ -53,7 +54,7 @@ class ChapterListFragment : VMBaseFragment<TocViewModel>(R.layout.fragment_chapt
         ivChapterBottom.setColorFilter(btc, PorterDuff.Mode.SRC_IN)
         initRecyclerView()
         initView()
-        viewModel.bookData.observe(this@ChapterListFragment) {
+        viewModel.bookData.observe(viewLifecycleOwner) {
             initBook(it)
         }
     }
@@ -81,12 +82,12 @@ class ChapterListFragment : VMBaseFragment<TocViewModel>(R.layout.fragment_chapt
 
     @SuppressLint("SetTextI18n")
     private fun initBook(book: Book) {
-        lifecycleScope.launch {
-            upChapterList(null)
+        viewLifecycleOwner.lifecycleScope.launch {
             durChapterIndex = book.durChapterIndex
+            upChapterList(viewModel.searchKey)
             binding.tvCurrentChapterInfo.text =
                 "${book.durChapterTitle}(${book.durChapterIndex + 1}/${book.simulatedTotalChapterNum()})"
-            initCacheFileNames(book)
+            if (!viewModel.isRemote) initCacheFileNames(book)
         }
     }
 
@@ -119,8 +120,14 @@ class ChapterListFragment : VMBaseFragment<TocViewModel>(R.layout.fragment_chapt
     }
 
     override fun upChapterList(searchKey: String?) {
-        lifecycleScope.launch {
+        chapterQuery?.cancel()
+        chapterQuery = viewLifecycleOwner.lifecycleScope.launch {
             withContext(IO) {
+                if (viewModel.isRemote) {
+                    val chapters = viewModel.remoteChapters()
+                    chapterList = chapters
+                    return@withContext if (searchKey.isNullOrBlank()) chapters else chapters.filter { it.title.contains(searchKey, ignoreCase = true) }
+                }
                 val end = (book?.simulatedTotalChapterNum() ?: Int.MAX_VALUE) - 1
                 when {
                     searchKey.isNullOrBlank() ->

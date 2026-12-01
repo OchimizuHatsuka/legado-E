@@ -3,6 +3,7 @@ package io.legado.app.ui.server
 import android.util.LruCache
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.data.entities.Bookmark
 import io.legado.app.model.RemoteNovelSession
 import io.legado.app.model.REMOTE_NOVEL_SCHEME
 import io.legado.app.ui.book.read.page.entities.TextChapter
@@ -26,9 +27,11 @@ internal class ServerNovel(
     toc: ServerToc,
     pending: NovelQueue?,
     private val bookmark: ServerBookmark? = null,
+    private val explicitChapter: Int? = null,
 ) : RemoteNovelSession {
     // The native reader uses bookUrl for render/cache identity. Keep it separate from source URLs and Room.
     private val nativeKey = nativeBookUrl(connection, item)
+    override val inBookshelf get() = item.shelfId.isNotBlank()
     private val entries = toc.chapters.toList()
     private val contentCache = LruCache<Int, String>(4)
     private val revisions = ConcurrentHashMap<Int, String>()
@@ -39,14 +42,17 @@ internal class ServerNovel(
     private val pendingPosition = (pending?.tail ?: pending?.head)?.takeIf { it.sourceVersion == state.sourceVersion }?.let {
         ServerPosition(it.chapterUrl, it.chapterIndex, it.chapterTitle, 0.0, it.anchor)
     }
-    private var restore = bookmark?.let { ServerPosition(it.chapterUrl.orEmpty(), it.chapterIndex, it.chapterName, 0.0, it.anchor) }
-        ?: pendingPosition ?: state.progress
-    private val startChapter = restore?.let { saved ->
+    private var restore = (bookmark?.let { ServerPosition(it.chapterUrl.orEmpty(), it.chapterIndex, it.chapterName, 0.0, it.anchor) }
+        ?: pendingPosition ?: state.progress).takeIf { explicitChapter == null }
+    private val startChapter = explicitChapter?.coerceIn(entries.indices) ?: restore?.let { saved ->
         val byUrl = entries.indexOfFirst { it.url == saved.chapterUrl }
         val title = saved.chapterTitle?.let(::normalizedTitle)
         val byTitle = if (!title.isNullOrBlank()) entries.indices.filter { normalizedTitle(entries[it].title) == title }.singleOrNull() else null
         (byUrl.takeIf { it >= 0 } ?: byTitle ?: saved.chapterIndex).coerceIn(entries.indices)
     } ?: item.chapterIndex.coerceIn(entries.indices)
+    private var restoreChapter = startChapter
+    private var restoreBookmarkOffset = bookmark?.chapterPos
+    private var marksById = emptyMap<Long, ServerBookmark>()
 
     override val book = Book(
         bookUrl = nativeKey,
@@ -67,7 +73,7 @@ internal class ServerNovel(
         val chapterUrl = entries[chapter.index].url
         val body = try { client.content(connection, item, chapterUrl, interactive) }
         catch (error: IOException) {
-            if (error is ServerClientException && error.status?.let { it in 400..499 } != false) throw error
+            if (!inBookshelf || error is ServerClientException && error.status?.let { it in 400..499 } != false) throw error
             storage.body(connection, item, chapterUrl) ?: throw ServerClientException(io.legado.app.R.string.server_not_downloaded)
         }
         revisions[chapter.index] = body.revision
@@ -88,7 +94,11 @@ internal class ServerNovel(
         contentCache.remove(index)
     }
 
+    override suspend fun cachedContent(chapter: BookChapter): String? = contentCache.get(chapter.index)
+        ?: entries.getOrNull(chapter.index)?.takeIf { inBookshelf }?.let { storage.body(connection, item, it.url)?.content }
+
     override suspend fun illustration(src: String): ByteArray? {
+        if (!inBookshelf) return null
         val (chapterUrl, upstream, revision) = images[src] ?: return null
         return try {
             storage.readImage(connection, item, imageKey(chapterUrl, revision, upstream))
@@ -100,13 +110,15 @@ internal class ServerNovel(
 
     override fun restorePosition(chapter: TextChapter): Int? {
         val saved = restore ?: return null
-        if (chapter.chapter.index != startChapter) return null
+        if (chapter.chapter.index != restoreChapter) return null
         restore = null
+        val bookmarkOffset = restoreBookmarkOffset
+        restoreBookmarkOffset = null
         val paragraphs = textParagraphs(chapter)
         val anchor = saved.anchor
         if (anchor == null) {
-            if (bookmark != null) {
-                var offset = bookmark.chapterPos
+            if (bookmarkOffset != null) {
+                var offset = bookmarkOffset
                 for (paragraph in paragraphs) {
                     val text = paragraph.text.trim()
                     if (offset <= text.length) return paragraph.chapterPosition + (paragraph.text.length - paragraph.text.trimStart().length) + offset
@@ -150,13 +162,46 @@ internal class ServerNovel(
     }
 
     override suspend fun addBookmark(chapter: TextChapter, position: Int, note: String): Boolean {
+        if (!inBookshelf) return false
         val (anchor, offset) = positionAnchor(chapter, position) ?: return false
         val index = chapter.chapter.index
         client.addBookmark(connection, item, entries[index], index, offset, anchor, note)
         return true
     }
 
+    override suspend fun bookmarks(): List<Bookmark> = if (!inBookshelf) emptyList() else client.bookmarks(connection, item.shelfId).also { marks ->
+        marksById = marks.associateBy { it.id }
+    }.mapNotNull { mark ->
+        bookmarkChapter(mark)?.let { index ->
+            Bookmark(time = mark.id, bookName = item.name, bookAuthor = item.author, chapterIndex = index,
+                chapterName = mark.chapterName ?: entries[index].title, chapterPos = mark.chapterPos,
+                bookText = mark.bookText.orEmpty(), content = mark.content.orEmpty())
+        }
+    }
+
+    override suspend fun editBookmark(bookmark: Bookmark) {
+        val mark = marksById.getValue(bookmark.time)
+        client.editBookmark(connection, mark, bookmark.content, bookmark.bookText)
+    }
+
+    override suspend fun deleteBookmark(bookmark: Bookmark) {
+        client.deleteBookmark(connection, marksById.getValue(bookmark.time))
+    }
+
+    override fun restoreBookmark(id: Long): Int? {
+        val mark = marksById[id] ?: return null
+        val index = bookmarkChapter(mark) ?: return null
+        restore = ServerPosition(entries[index].url, index, entries[index].title, 0.0, mark.anchor)
+        restoreChapter = index
+        restoreBookmarkOffset = mark.chapterPos
+        return index
+    }
+
+    private fun bookmarkChapter(mark: ServerBookmark): Int? = entries.indexOfFirst { it.url == mark.chapterUrl }
+        .takeIf { it >= 0 } ?: mark.chapterIndex.takeIf { it in entries.indices }
+
     override fun savePosition(chapter: TextChapter, position: Int): Boolean {
+        if (!inBookshelf) return false
         val (anchor, _) = positionAnchor(chapter, position) ?: return false
         val index = chapter.chapter.index
         val part = entries[index]
@@ -190,6 +235,7 @@ internal class ServerNovel(
     }
 
     suspend fun syncProgress(): NovelReply? {
+        if (!inBookshelf) return null
         val response = ServerProgressQueue.flush(client, storage, connection, item.shelfId) ?: return null
         if (response.applied && response.state.sourceVersion == state.sourceVersion) {
             state = response.state.copy(version = response.acknowledgedVersion ?: response.state.version)
@@ -205,8 +251,10 @@ internal class ServerNovel(
         private fun normalizedTitle(title: String) = title.lowercase().filter { it.isLetterOrDigit() }
         private fun imageKey(url: String, revision: String, src: String) = "$url\u0000$revision\u0000$src"
 
-        fun nativeBookUrl(connection: ServerConnection, book: ServerBook): String =
-            "$REMOTE_NOVEL_SCHEME${connection.instanceId}/${book.shelfId}/${book.sourceVersion}"
+        fun nativeBookUrl(connection: ServerConnection, book: ServerBook): String {
+            val id = book.shelfId.ifBlank { "preview-${UUID.nameUUIDFromBytes("${book.sourceId}\u0000${book.bookUrl}".toByteArray(Charsets.UTF_8))}" }
+            return "$REMOTE_NOVEL_SCHEME${connection.instanceId}/$id/${book.sourceVersion}"
+        }
 
         suspend fun download(client: ServerLibraryClient, connection: ServerConnection, item: ServerBook, storage: ServerReadingStorage,
                              chapters: List<ServerChapter>, onProgress: (Int) -> Unit) {
