@@ -27,6 +27,7 @@ import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.model.ImageProvider
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.model.EXTRA_REMOTE_NOVEL
 import io.legado.app.model.SourceCallBack
 import io.legado.app.model.localBook.LocalBook
 import io.legado.app.model.webBook.WebBook
@@ -72,6 +73,10 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
 
     fun initReadBookConfig(intent: Intent) {
         val bookUrl = intent.getStringExtra("bookUrl")
+        if (intent.getBooleanExtra(EXTRA_REMOTE_NOVEL, false)) {
+            ReadBook.remoteNovel?.book?.takeIf { it.bookUrl == bookUrl }?.let(ReadBook::upReadBookConfig)
+            return
+        }
         val book = when {
             bookUrl.isNullOrEmpty() -> appDb.bookDao.lastReadBook
             else -> appDb.bookDao.getBook(bookUrl)
@@ -84,6 +89,20 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
      */
     fun initData(intent: Intent, success: (() -> Unit)? = null) {
         execute {
+            if (intent.getBooleanExtra(EXTRA_REMOTE_NOVEL, false)) {
+                val remote = ReadBook.remoteNovel?.takeIf { it.book.bookUrl == intent.getStringExtra("bookUrl") }
+                if (remote == null) {
+                    ReadBook.upMsg("请从服务端书架重新打开这本书")
+                    return@execute
+                }
+                ReadBook.inBookshelf = true
+                ReadBook.chapterChanged = false
+                ReadBook.resetData(remote.book)
+                isInitFinish = true
+                ReadBook.upMsg(null)
+                ReadBook.loadContent(resetPageOffset = true)
+                return@execute
+            }
             ReadBook.inBookshelf = intent.getBooleanExtra("inBookshelf", true)
             ReadBook.chapterChanged = intent.getBooleanExtra("chapterChanged", false)
             val bookUrl = intent.getStringExtra("bookUrl")
@@ -111,7 +130,7 @@ class ReadBookViewModel(application: Application) : BaseViewModel(application) {
             ReadBook.upMsg(msg)
             AppLog.put(msg, it)
         }.onFinally {
-            ReadBook.saveRead()
+            if (!intent.getBooleanExtra(EXTRA_REMOTE_NOVEL, false)) ReadBook.saveRead()
         }
     }
 

@@ -19,6 +19,7 @@ import io.legado.app.help.book.isSameNameAuthor
 import io.legado.app.help.book.readSimulating
 import io.legado.app.help.book.simulatedTotalChapterNum
 import io.legado.app.help.book.update
+import io.legado.app.help.book.BookContent
 import io.legado.app.help.config.AppConfig
 import io.legado.app.help.config.ReadBookConfig
 import io.legado.app.help.coroutine.Coroutine
@@ -47,6 +48,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -95,12 +97,23 @@ object ReadBook : CoroutineScope by MainScope() {
     val preDownloadSemaphore = Semaphore(2)
     val executor = globalExecutor
 
+    @Volatile
+    internal var remoteNovel: RemoteNovelSession? = null
+
+    internal fun remoteNovelFor(book: Book): RemoteNovelSession? =
+        remoteNovel?.takeIf { it.book.bookUrl == book.bookUrl }
+
+    private fun readerChapter(book: Book, index: Int): BookChapter? {
+        val remote = remoteNovelFor(book)
+        return if (remote != null) remote.chapters.getOrNull(index) else appDb.bookChapterDao.getChapter(book.bookUrl, index)
+    }
+
     fun resetData(book: Book) {
         releaseAndCancel()
         ReadBook.book = book
         readRecord.bookName = book.name
         readRecord.readTime = appDb.readRecordDao.getReadTime(book.name) ?: 0
-        chapterSize = appDb.bookChapterDao.getChapterCount(book.bookUrl)
+        chapterSize = remoteNovelFor(book)?.chapters?.size ?: appDb.bookChapterDao.getChapterCount(book.bookUrl)
         simulatedChapterSize = if (book.readSimulating()) {
             book.simulatedTotalChapterNum()
         } else {
@@ -128,7 +141,7 @@ object ReadBook : CoroutineScope by MainScope() {
     fun upData(book: Book) {
         releaseAndCancel()
         ReadBook.book = book
-        chapterSize = appDb.bookChapterDao.getChapterCount(book.bookUrl)
+        chapterSize = remoteNovelFor(book)?.chapters?.size ?: appDb.bookChapterDao.getChapterCount(book.bookUrl)
         simulatedChapterSize = if (book.readSimulating()) {
             book.simulatedTotalChapterNum()
         } else {
@@ -158,6 +171,10 @@ object ReadBook : CoroutineScope by MainScope() {
     }
 
     fun upWebBook(book: Book) {
+        if (remoteNovelFor(book) != null) {
+            bookSource = null
+            return
+        }
         if (book.isLocal) {
             bookSource = null
             if (book.getImageStyle().isNullOrBlank() && (book.isImage || book.isPdf)) {
@@ -236,6 +253,7 @@ object ReadBook : CoroutineScope by MainScope() {
 
     fun uploadProgress(toast: Boolean = false, successAction: (() -> Unit)? = null) {
         book?.let {
+            if (remoteNovelFor(it) != null) return
             launch(IO) {
                 AppWebDav.uploadBookProgress(it, toast) {
                     successAction?.invoke()
@@ -257,6 +275,7 @@ object ReadBook : CoroutineScope by MainScope() {
     ) {
         if (!AppConfig.syncBookProgress) return
         val book = book ?: return
+        if (remoteNovelFor(book) != null) return
         Coroutine.async {
             AppWebDav.getBookProgress(book)
         }.onError {
@@ -573,9 +592,10 @@ object ReadBook : CoroutineScope by MainScope() {
     ) {
         Coroutine.async {
             val book = book!!
-            val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, index) ?: return@async
+            val chapter = readerChapter(book, index) ?: return@async
             if (addLoading(index)) {
-                BookHelp.getContent(book, chapter)?.let {
+                val cached = if (remoteNovelFor(book) == null) BookHelp.getContent(book, chapter) else null
+                cached?.let {
                     contentLoadFinish(
                         book,
                         chapter,
@@ -604,8 +624,11 @@ object ReadBook : CoroutineScope by MainScope() {
         if (addLoading(index)) {
             try {
                 val book = book!!
-                val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, index)!!
-                val content = BookHelp.getContent(book, chapter) ?: downloadAwait(chapter)
+                val chapter = readerChapter(book, index) ?: return@withContext
+                val remote = remoteNovelFor(book)
+                val content = if (remote != null) remote.content(chapter, interactive = index == durChapterIndex)
+                else BookHelp.getContent(book, chapter) ?: downloadAwait(chapter)
+                if (remote != null && (remoteNovel !== remote || ReadBook.book !== book)) return@withContext
                 contentLoadFinishAwait(book, chapter, content, upContent, resetPageOffset)
                 success?.invoke()
             } catch (e: Exception) {
@@ -626,8 +649,8 @@ object ReadBook : CoroutineScope by MainScope() {
             return
         }
         val book = book ?: return
-        val chapter = appDb.bookChapterDao.getChapter(book.bookUrl, index) ?: return
-        if (BookHelp.hasContent(book, chapter)) {
+        val chapter = readerChapter(book, index) ?: return
+        if (remoteNovelFor(book) == null && BookHelp.hasContent(book, chapter)) {
             downloadedChapters.add(chapter.index)
         } else {
             delay(1000)
@@ -648,6 +671,26 @@ object ReadBook : CoroutineScope by MainScope() {
         success: (() -> Unit)? = null
     ) {
         val book = book ?: return removeLoading(chapter.index)
+        val remote = remoteNovelFor(book)
+        if (remote != null) {
+            scope.launch(IO) {
+                try {
+                    val content = if (semaphore == null) remote.content(chapter, interactive = chapter.index == durChapterIndex)
+                    else semaphore.withPermit { remote.content(chapter, interactive = false) }
+                    if (remoteNovel !== remote || ReadBook.book !== book) return@launch
+                    if (chapter.index == durChapterIndex && msg != null) upMsg(null)
+                    contentLoadFinish(book, chapter, content, resetPageOffset = resetPageOffset, success = success)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (remoteNovel === remote && ReadBook.book === book) {
+                        removeLoading(chapter.index)
+                        if (chapter.index == durChapterIndex) upMsg(error.message ?: "无法读取服务端章节，请重试")
+                    }
+                }
+            }
+            return
+        }
         val bookSource = bookSource
         if (bookSource != null) {
             CacheBook.getOrCreate(bookSource, book).download(scope, chapter, semaphore)
@@ -705,14 +748,7 @@ object ReadBook : CoroutineScope by MainScope() {
         }
         chapterLoadingJobs[chapter.index]?.cancel()
         val job = Coroutine.async(this, start = CoroutineStart.LAZY) {
-            val contentProcessor = ContentProcessor.get(book.name, book.origin)
-            val displayTitle = chapter.getDisplayTitle(
-                contentProcessor.getTitleReplaceRules(),
-                book.getUseReplaceRule(),
-                replaceBook = book.toReplaceBook()
-            )
-            val contents = contentProcessor
-                .getContent(book, chapter, content, includeTitle = false)
+            val (displayTitle, contents) = readerContent(book, chapter, content)
             ensureActive()
             val textChapter = ChapterProvider.getTextChapterAsync(
                 this, book, chapter, displayTitle, contents, simulatedChapterSize
@@ -740,7 +776,9 @@ object ReadBook : CoroutineScope by MainScope() {
                         }
                         callBack?.onLayoutPageCompleted(index, page)
                     }
-                    if (upContent) callBack?.upContent(offset, !available && resetPageOffset)
+                    val restored = restoreRemotePosition(book, textChapter)
+                    if (upContent) callBack?.upContent(offset, restored || !available && resetPageOffset)
+                    if (!restored && remoteNovelFor(book) != null) saveRead()
                     curPageChanged()
                     callBack?.contentLoadFinish()
                 }
@@ -794,14 +832,7 @@ object ReadBook : CoroutineScope by MainScope() {
             return
         }
         kotlin.runCatching {
-            val contentProcessor = ContentProcessor.get(book.name, book.origin)
-            val displayTitle = chapter.getDisplayTitle(
-                contentProcessor.getTitleReplaceRules(),
-                book.getUseReplaceRule(),
-                replaceBook = book.toReplaceBook()
-            )
-            val contents = contentProcessor
-                .getContent(book, chapter, content, includeTitle = false)
+            val (displayTitle, contents) = readerContent(book, chapter, content)
             val textChapter = ChapterProvider.getTextChapterAsync(
                 this@ReadBook, book, chapter, displayTitle, contents, simulatedChapterSize
             )
@@ -828,7 +859,9 @@ object ReadBook : CoroutineScope by MainScope() {
                         }
                         callBack?.onLayoutPageCompleted(index, page)
                     }
-                    if (upContent) callBack?.upContent(offset, !available && resetPageOffset)
+                    val restored = restoreRemotePosition(book, textChapter)
+                    if (upContent) callBack?.upContent(offset, restored || !available && resetPageOffset)
+                    if (!restored && remoteNovelFor(book) != null) saveRead()
                     curPageChanged()
                     callBack?.contentLoadFinish()
                 }
@@ -862,6 +895,28 @@ object ReadBook : CoroutineScope by MainScope() {
             AppLog.put("ChapterProvider ERROR", it)
             appCtx.toastOnUi("ChapterProvider ERROR:\n${it.stackTraceStr}")
         }
+    }
+
+    private fun readerContent(book: Book, chapter: BookChapter, content: String): Pair<String, BookContent> {
+        if (remoteNovelFor(book) != null) {
+            // Native layout consumes the configured indentation prefix before laying out each paragraph.
+            val paragraphs = content.lineSequence().filter { it.isNotBlank() }
+                .map { "${ReadBookConfig.paragraphIndent}$it" }.toList()
+            return chapter.title to BookContent(false, paragraphs, null)
+        }
+        val processor = ContentProcessor.get(book.name, book.origin)
+        val title = chapter.getDisplayTitle(processor.getTitleReplaceRules(), book.getUseReplaceRule(), replaceBook = book.toReplaceBook())
+        return title to processor.getContent(book, chapter, content, includeTitle = false)
+    }
+
+    private suspend fun restoreRemotePosition(book: Book, chapter: TextChapter): Boolean {
+        val position = remoteNovelFor(book)?.restorePosition(chapter) ?: return false
+        withContext(Main) {
+            durChapterPos = position
+            book.durChapterIndex = durChapterIndex
+            book.durChapterPos = position
+        }
+        return true
     }
 
     /**
@@ -907,6 +962,17 @@ object ReadBook : CoroutineScope by MainScope() {
 
     fun saveRead(pageChanged: Boolean = false) {
         val book = book ?: return
+        val remote = remoteNovelFor(book)
+        if (remote != null) {
+            if (book.durChapterIndex != durChapterIndex || book.durChapterPos != durChapterPos) {
+                val chapter = curTextChapter?.takeIf { it.chapter.index == durChapterIndex } ?: return
+                if (remote.savePosition(chapter, durChapterPos)) {
+                    book.durChapterIndex = durChapterIndex
+                    book.durChapterPos = durChapterPos
+                }
+            }
+            return
+        }
         executor.execute {
             kotlin.runCatching {
                 book.lastCheckCount = 0
@@ -936,7 +1002,7 @@ object ReadBook : CoroutineScope by MainScope() {
      * 预下载
      */
     private fun preDownload() {
-        if (book?.isLocal == true) return
+        if (book?.let { it.isLocal || remoteNovelFor(it) != null } == true) return
         executor.execute {
             if (AppConfig.preDownloadNum < 2) {
                 upToc()

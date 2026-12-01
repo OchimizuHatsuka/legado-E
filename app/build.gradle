@@ -21,7 +21,7 @@ static def releaseTime() {
 
 def name = "legado"
 def version = "3." + releaseTime()
-def gitCommits = Integer.parseInt('git rev-list HEAD --count'.execute().text.trim())
+def gitCommits = ['git', 'rev-list', 'HEAD', '--count'].execute(null, rootDir).text.trim().toInteger()
 
 android {
     compileSdk = compile_sdk_version
@@ -109,6 +109,12 @@ android {
             dimension "mode"
             manifestPlaceholders.put("APP_CHANNEL_VALUE", "app")
         }
+        server {
+            dimension "mode"
+            applicationIdSuffix '.server'
+            minSdk 23
+            manifestPlaceholders.put("APP_CHANNEL_VALUE", "server")
+        }
     }
 
     android.applicationVariants.configureEach { variant ->
@@ -116,6 +122,11 @@ android {
             def flavor = variant.productFlavors[0].name
             outputFileName = "${name}_${flavor}_${defaultConfig.versionName}.apk"
         }
+    }
+
+    // The server flavor uses device pairing and has no Firebase registration.
+    tasks.matching { it.name ==~ /processServer(Debug|Release)GoogleServices/ }.configureEach {
+        enabled = false
     }
 
 

@@ -58,6 +58,7 @@ import io.legado.app.lib.dialogs.selector
 import io.legado.app.lib.theme.accentColor
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
+import io.legado.app.model.EXTRA_REMOTE_NOVEL
 import io.legado.app.model.analyzeRule.AnalyzeRule
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
@@ -265,6 +266,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
     private var justInitData: Boolean = false
     private var syncDialog: AlertDialog? = null
+    private val isRemoteNovel get() = intent.getBooleanExtra(EXTRA_REMOTE_NOVEL, false)
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onActivityCreated(savedInstanceState: Bundle?) {
@@ -315,6 +317,7 @@ class ReadBookActivity : BaseReadBookActivity(),
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (isRemoteNovel || intent.getBooleanExtra(EXTRA_REMOTE_NOVEL, false)) setIntent(intent)
         viewModel.initData(intent)
     }
 
@@ -378,14 +381,14 @@ class ReadBookActivity : BaseReadBookActivity(),
         ReadBook.cancelPreDownloadTask()
         unregisterReceiver(timeBatteryReceiver)
         upSystemUiVisibility()
-        if (!BuildConfig.DEBUG && ReadBook.inBookshelf) {
+        if (!isRemoteNovel && !BuildConfig.DEBUG && ReadBook.inBookshelf) {
             if (AppConfig.syncBookProgressPlus) {
                 ReadBook.syncProgress()
             } else {
                 ReadBook.uploadProgress()
             }
         }
-        if (!BuildConfig.DEBUG) {
+        if (!isRemoteNovel && !BuildConfig.DEBUG) {
             Backup.autoBack(this)
         }
         justInitData = false
@@ -402,6 +405,7 @@ class ReadBookActivity : BaseReadBookActivity(),
             }.show()
         }
         menu.iconItemOnLongClick(R.id.menu_refresh) {
+            if (isRemoteNovel) return@iconItemOnLongClick
             PopupMenu(this, it).apply {
                 inflate(R.menu.book_read_refresh)
                 this.menu.applyOpenTint(this@ReadBookActivity)
@@ -430,6 +434,10 @@ class ReadBookActivity : BaseReadBookActivity(),
     private fun upMenu() {
         val menu = menu ?: return
         val book = ReadBook.book ?: return
+        if (isRemoteNovel) {
+            for (i in 0 until menu.size) menu[i].isVisible = remoteMenuItem(menu[i].itemId)
+            return
+        }
         val onLine = !book.isLocal
         for (i in 0 until menu.size) {
             val item = menu[i]
@@ -464,7 +472,19 @@ class ReadBookActivity : BaseReadBookActivity(),
     /**
      * 菜单
      */
+    private fun remoteMenuItem(id: Int): Boolean = id == R.id.menu_refresh || id == R.id.menu_page_anim || id == R.id.menu_help || id == R.id.menu_add_bookmark
+
     override fun onCompatOptionsItemSelected(item: MenuItem): Boolean {
+        if (isRemoteNovel) {
+            if (!remoteMenuItem(item.itemId)) return true
+            if (item.itemId == R.id.menu_refresh) {
+                ReadBook.remoteNovel?.forgetContent(ReadBook.durChapterIndex)
+                ReadBook.clearTextChapter()
+                ReadBook.loadContent(resetPageOffset = false)
+                binding.readMenu.runMenuOut()
+                return true
+            }
+        }
         when (item.itemId) {
             R.id.menu_change_source,
             R.id.menu_book_change_source -> {
@@ -1170,6 +1190,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun openBookInfoActivity() {
+        if (isRemoteNovel) return
         ReadBook.book?.let {
             bookInfoActivity.launch {
                 putExtra("name", it.name)
@@ -1182,6 +1203,7 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 替换
      */
     override fun openReplaceRule() {
+        if (isRemoteNovel) return
         replaceActivity.launch(Intent(this, ReplaceRuleActivity::class.java))
     }
 
@@ -1189,6 +1211,18 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 打开目录
      */
     override fun openChapterList() {
+        if (isRemoteNovel) {
+            val book = ReadBook.book ?: return
+            val chapters = ReadBook.remoteNovelFor(book)?.chapters ?: return
+            AlertDialog.Builder(this)
+                .setTitle(book.name)
+                .setSingleChoiceItems(chapters.map { it.title }.toTypedArray(), ReadBook.durChapterIndex) { dialog, index ->
+                    dialog.dismiss()
+                    viewModel.openChapter(index)
+                }
+                .show()
+            return
+        }
         ReadBook.book?.let {
             tocActivity.launch(it.bookUrl)
         }
@@ -1198,6 +1232,7 @@ class ReadBookActivity : BaseReadBookActivity(),
      * 打开搜索界面
      */
     override fun openSearchActivity(searchWord: String?) {
+        if (isRemoteNovel) return
         val book = ReadBook.book ?: return
         searchContentActivity.launch {
             putExtra("bookUrl", book.bookUrl)
@@ -1642,6 +1677,24 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun addBookmark() {
+        if (isRemoteNovel) {
+            val novel = ReadBook.remoteNovel ?: return
+            val chapter = ReadBook.curTextChapter ?: return
+            val position = ReadBook.durChapterPos
+            val note = android.widget.EditText(this)
+            AlertDialog.Builder(this).setTitle(R.string.bookmark_add).setView(note).setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(android.R.string.ok) { _, _ ->
+                    val value = note.text.toString()
+                    lifecycleScope.launch {
+                        try {
+                            if (novel.addBookmark(chapter, position, value)) toastOnUi(R.string.bookmark_add)
+                        } catch (error: kotlinx.coroutines.CancellationException) {
+                            throw error
+                        } catch (error: Exception) { toastOnUi(error.message.orEmpty()) }
+                    }
+                }.show()
+            return
+        }
         val book = ReadBook.book
         val page = ReadBook.curTextChapter?.getPage(ReadBook.durPageIndex)
         if (book != null && page != null) {
@@ -1656,6 +1709,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun changeReplaceRuleState() {
+        if (isRemoteNovel) return
         ReadBook.book?.let {
             it.setUseReplaceRule(!it.getUseReplaceRule())
             ReadBook.saveRead()
@@ -1689,6 +1743,7 @@ class ReadBookActivity : BaseReadBookActivity(),
     }
 
     override fun finish() {
+        if (isRemoteNovel) return super.finish()
         val book = ReadBook.book ?: return super.finish()
         if (ReadBook.inBookshelf) {
             callBackBookEnd()
@@ -1727,10 +1782,14 @@ class ReadBookActivity : BaseReadBookActivity(),
         binding.readView.onDestroy()
         ReadBook.unregister(this)
         handler.removeCallbacksAndMessages(null) // 清理Handler消息
-        if (!ReadBook.inBookshelf && !isChangingConfigurations) {
+        if (isRemoteNovel) {
+            if (isFinishing && ReadBook.remoteNovel?.book?.bookUrl == intent.getStringExtra("bookUrl")) {
+                ReadBook.remoteNovel = null
+            }
+        } else if (!ReadBook.inBookshelf && !isChangingConfigurations) {
             viewModel.removeFromBookshelf(null)
         }
-        if (!BuildConfig.DEBUG) {
+        if (!isRemoteNovel && !BuildConfig.DEBUG) {
             Backup.autoBack(this)
         }
     }

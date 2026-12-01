@@ -129,6 +129,12 @@ object ImageProvider {
         return withContext(IO) {
             val vFile = BookHelp.getImage(book, src)
             if (!BookHelp.isImageExist(book, src)) {
+                if (book.bookUrl.startsWith(REMOTE_NOVEL_SCHEME)) {
+                    ReadBook.remoteNovelFor(book)?.illustration(src)?.let { data ->
+                        FileUtils.createFileIfNotExist(vFile.absolutePath).writeBytes(data)
+                    }
+                    return@withContext vFile
+                }
                 val inputStream = when {
                     book.isEpub -> EpubFile.getImage(book, src)
                     book.isPdf -> PdfFile.getImage(book, src)
